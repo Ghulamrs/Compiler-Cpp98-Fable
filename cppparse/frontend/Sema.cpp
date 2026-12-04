@@ -133,10 +133,24 @@ const Type* TypeTable::unqualified(const Type* t)
     return intern(n);
 }
 
-const Type* TypeTable::pointer(const Type* to) { Type t; t.kind = Type::Pointer; t.inner = to; return intern(t); }
-const Type* TypeTable::reference(const Type* to) { if (to && to->kind == Type::Reference) return to; Type t; t.kind = Type::Reference; t.inner = to; return intern(t); }
+// a function type as the type a pointer, a reference or a member pointer refers to: its parameters without their
+// top-level cv (8.3.5/3: "int (*)(const int)" is "int (*)(int)", row G60); a declared function's own type keeps
+// them for cl's names ("int g(int* const)" is ?g@@YAHQEAH@Z)
+const Type* TypeTable::plainFunction(const Type* f)
+{
+    if (!f || f->kind != Type::Function) return f;
+    bool cv = false;
+    for (size_t i = 0; i < f->params.size() && !cv; ++i) cv = f->params[i] && (f->params[i]->isConst || f->params[i]->isVolatile);
+    if (!cv) return f;
+    Type n = *f;
+    for (size_t i = 0; i < n.params.size(); ++i) n.params[i] = unqualified(n.params[i]);
+    return intern(n);
+}
+
+const Type* TypeTable::pointer(const Type* to) { Type t; t.kind = Type::Pointer; t.inner = plainFunction(to); return intern(t); }
+const Type* TypeTable::reference(const Type* to) { if (to && to->kind == Type::Reference) return to; Type t; t.kind = Type::Reference; t.inner = plainFunction(to); return intern(t); }
 const Type* TypeTable::array(const Type* of, long size) { Type t; t.kind = Type::Array; t.inner = of; t.arraySize = size; return intern(t); }
-const Type* TypeTable::memberPointer(const Type* cls, const Type* target) { Type t; t.kind = Type::MemberPointer; t.memberClass = cls; t.inner = target; return intern(t); }
+const Type* TypeTable::memberPointer(const Type* cls, const Type* target) { Type t; t.kind = Type::MemberPointer; t.memberClass = cls; t.inner = plainFunction(target); return intern(t); }
 const Type* TypeTable::classType(Symbol* cls) { Type t; t.kind = Type::Class; t.decl = cls; return intern(t); }
 const Type* TypeTable::enumType(Symbol* en) { Type t; t.kind = Type::Enum; t.decl = en; return intern(t); }
 const Type* TypeTable::dependent(Symbol* param) { Type t; t.kind = Type::Dependent; t.decl = param; return intern(t); }
@@ -170,7 +184,12 @@ void TypeTable::memberPointerModel(const Symbol* cls, bool& multiple, bool& virt
     }
 }
 
-namespace { bool nonVirtualOffset(const Symbol* derived, const Symbol* base, int& off, int depth); }
+namespace {
+bool nonVirtualOffset(const Symbol* derived, const Symbol* base, int& off, int depth);
+bool sameSignature(const Type* a, const Type* b);
+bool overridesFunction(const Symbol* m, const Symbol* v);
+bool declaredVolatile(const Symbol* f);
+}
 
 int TypeTable::vbptrOrigin(const Symbol* cls)
 {
@@ -383,7 +402,7 @@ Scope* Program::newScope(Scope::Kind k, Scope* parent, Symbol* owner)
 
 Sema::Sema(TypeTable& types, Program& program)
     : m_types(types), m_prog(program), m_currentFunction(0), m_currentClass(0), m_qualifierTrace(0), m_typeAccess(false), m_delayTypeAccess(false), m_loopDepth(0), m_switchDepth(0), m_depth(0),
-      m_classOrder(0), m_bodyOrder(-1), m_specOrder(0), m_bodySpecOrder(0x7FFFFFFF), m_definingDepth(0), m_hasGoto(false), m_strictDeduce(false), m_argDeduce(false), m_instantiationDepth(0), m_instantiationOverflow(false), m_externalArena(0) {}
+      m_classOrder(0), m_varOrder(0), m_bodyOrder(-1), m_specOrder(0), m_bodySpecOrder(0x7FFFFFFF), m_definingDepth(0), m_hasGoto(false), m_strictDeduce(false), m_argDeduce(false), m_instantiationDepth(0), m_instantiationOverflow(false), m_externalArena(0) {}
 
 void Sema::queueBody(PendingBody pb)
 {
@@ -479,10 +498,12 @@ void Sema::discardInstantiation(Symbol* cls)
     if (!cls->members) return;
     for (size_t i = 0; i < cls->members->order.size(); ++i) {
         Symbol* m = cls->members->order[i];
+        // (not what a using-declaration names: a base's member, which stays; row G50)
+        if ((m->kind == Symbol::Function || m->kind == Symbol::Variable) && m->ownerClass && m->ownerClass != cls) continue;
         for (size_t k = 0; k < m_pending.size(); ++k) if (m_pending[k].fn == m) { m_pending.erase(m_pending.begin() + static_cast<std::ptrdiff_t>(k)); --k; }
         if (m->kind == Symbol::Function) { m->hasBody = false; m->definition = 0; }
         else if (m->kind == Symbol::Variable) { m->isDefinition = false; m->init = 0; }
-        else if (m->kind == Symbol::Class && m != cls) discardInstantiation(m);
+        else if (m->kind == Symbol::Class && m != cls && m->scope == cls->members) discardInstantiation(m);
     }
 }
 
@@ -853,7 +874,7 @@ bool Sema::templateArgText(const std::vector<cxx::TemplateArg>& args, Scope* fro
                 }
             }
             const Type* t = typeOf(a.type->spec, from);
-            t = applyDeclarator(t, *a.type->decl, from, 0);
+            t = m_types.plainFunction(applyDeclarator(t, *a.type->decl, from, 0));   // W<int(int* const)> is W<int(int*)> (row G60; cl $$A6AHPEAH@Z)
             if (!t || t->kind == Type::Error) return false;
             types.push_back(t); ints.push_back(0);
             text += t->text();
@@ -922,13 +943,13 @@ Symbol* Sema::memberPointerArg(cxx::Expr* x, const Symbol* param)
     if (m->kind != Symbol::Function && !(m->kind == Symbol::Variable && m->isMember)) return 0;
     const Type* pt = param && param->type ? m_types.unqualified(param->type) : 0;
     if (pt && pt->kind == Type::MemberPointer && !pt->isDependent()) {
-        if (m->kind == Symbol::Function && pt->inner && m->type != pt->inner) {
+        if (m->kind == Symbol::Function && pt->inner && m_types.plainFunction(m->type) != pt->inner) {
             std::vector<Symbol*> cands;
             lookupMember(m->ownerClass, m->name, cands);
-            for (size_t k = 0; k < cands.size(); ++k) if (cands[k]->kind == Symbol::Function && !cands[k]->isStatic && cands[k]->type == pt->inner) { m = cands[k]; break; }
+            for (size_t k = 0; k < cands.size(); ++k) if (cands[k]->kind == Symbol::Function && !cands[k]->isStatic && m_types.plainFunction(cands[k]->type) == pt->inner) { m = cands[k]; break; }
         }
         const Type* mc = m_types.classType(m->ownerClass);
-        if (pt->memberClass != mc || pt->inner != m->type) return 0;
+        if (pt->memberClass != mc || pt->inner != (m->kind == Symbol::Function ? m_types.plainFunction(m->type) : m->type)) return 0;
     }
     return m;
 }
@@ -1077,8 +1098,15 @@ const Type* Sema::applyDeclarator(const Type* base, const cxx::Declarator& d, Sc
                 if (pa->decl) pt = applyDeclarator(pt, *pa->decl, in, 0, inside);
                 // parameters of array and function type decay
                 const bool wasArray = pt->kind == Type::Array;
-                if (listed) (*nestedArrays)[slot] = wasArray ? 1 : 0;
                 if (pt->kind == Type::Array || pt->kind == Type::Function) pt = m_types.decay(pt);
+                // a pointer, reference or member pointer to a function type refers to the type without its
+                // parameters' top-level cv (TypeTable::plainFunction, 8.3.5/3, row G60); the cv a pointer parameter
+                // of a function type inside a type was written with stays in the list for cl's names (P6AHQEAH@Z for
+                // "int (*fp)(int* const)"), bits 2 (const) and 4 (volatile) beside the array's 1. A function type
+                // itself keeps them: a function declared with a typedef of one is decorated with them (QEAH)
+                if (listed && pt->kind == Type::Pointer && (pt->isConst || pt->isVolatile))
+                    (*nestedArrays)[slot] = static_cast<char>((pt->isConst ? 2 : 0) | (pt->isVolatile ? 4 : 0));
+                if (listed && wasArray) (*nestedArrays)[slot] = static_cast<char>((*nestedArrays)[slot] | 1);
                 pts.push_back(pt);
                 if (params) {
                     Symbol* ps = m_prog.newSymbol(Symbol::Variable, pa->decl ? pa->decl->name.text() : std::string(""), 0);
@@ -1148,9 +1176,30 @@ void Sema::declare(cxx::Decl* d, Scope* in, cxx::Access access)
     }
     case cxx::Decl::UsingDecl: {
         std::vector<Symbol*> all;
-        resolveName(d->target, in, false, &all);
+        const cxx::TypeId* convType = d->target.parts.empty() ? 0 : d->target.parts.back().convType;
+        if (convType && d->target.parts.size() > 1) {
+            // "using B::operator int;": the conversion functions of B (or of its bases) to that type, however its
+            // name was written (12.3.2, 7.3.3; row G58: it was S101, the name being looked up as "operator")
+            Scope* q = scopeForQualifier(d->target, in);
+            if (q && q->kind == Scope::Class && q->owner) {
+                const Type* rt = typeOf(convType->spec, in);
+                if (convType->decl) rt = applyDeclarator(rt, *convType->decl, in, 0);
+                std::vector<Symbol*> cs;
+                conversionFunctions(q->owner, std::vector<const Type*>(), cs, 0);
+                for (size_t k = 0; k < cs.size(); ++k) if (cs[k]->type->inner == rt) all.push_back(cs[k]);
+            }
+        } else resolveName(d->target, in, false, &all);
         if (all.empty()) { if (!m_reportedUnknown.count(d->target.text())) { m_reportedUnknown.insert(d->target.text()); error(d->loc, "S101", "unknown name '" + d->target.text() + "' in using declaration"); } break; }
-        for (size_t i = 0; i < all.size(); ++i) in->add(all[i]);
+        for (size_t i = 0; i < all.size(); ++i) {
+            // a member function of the class declared before with the name and parameter types hides the base's
+            // (7.3.3/12, row G50; declareFunction for the other order). Not where either is volatile, which a
+            // function's type does not hold (row G42)
+            bool hidden = false;
+            const std::vector<Symbol*>* own = in->kind == Scope::Class && in->owner && all[i]->kind == Symbol::Function && !declaredVolatile(all[i]) ? in->find(all[i]->name) : 0;
+            for (size_t k = 0; own && k < own->size() && !hidden; ++k)
+                if ((*own)[k]->kind == Symbol::Function && (*own)[k]->ownerClass == in->owner && sameSignature((*own)[k]->type, all[i]->type) && !declaredVolatile((*own)[k])) hidden = true;
+            if (!hidden) in->add(all[i]);
+        }
         // in a class: the members of base classes named get the access of this declaration as members of the class (7.3.3, 11.3)
         if (in->kind == Scope::Class && in->owner) for (size_t i = 0; i < all.size(); ++i) { in->owner->usingMembers.push_back(all[i]); in->owner->usingAccess.push_back(access); }
         break;
@@ -1402,7 +1451,7 @@ bool overridesFunctionOf(const Symbol* m, const Symbol* vb)
     for (size_t t = 0; t < vb->vftables.size(); ++t)
         for (size_t s = 0; !vb->vftables[t].vbase && s < vb->vftables[t].fns.size(); ++s) {
             const Symbol* v = vb->vftables[t].fns[s];
-            if (v && !v->isDestructor && v->name == m->name && sameSignature(v->type, m->type)) return true;
+            if (v && !v->isDestructor && overridesFunction(m, v)) return true;
         }
     return false;
 }
@@ -1417,26 +1466,37 @@ bool overridesAny(const Symbol* m, const Symbol* cls)
         for (size_t t = 0; t < bc->vftables.size(); ++t)
             for (size_t s = 0; s < bc->vftables[t].fns.size(); ++s) {
                 const Symbol* v = bc->vftables[t].fns[s];
-                if (v && (m->isDestructor ? v->isDestructor : (!v->isDestructor && v->name == m->name && sameSignature(v->type, m->type)))) return true;
+                if (v && overridesFunction(m, v)) return true;
             }
     }
     return false;
 }
 
-// whether m, a function declared in a class, overrides v, a virtual function of a base, held against every part of
-// the two declarations: the name, the signature, each parameter's own type where sameSignature compares the kinds
-// alone (a parameter with a top-level const or volatile: two classes or two enumerations pass there), and for a
-// conversion function the type it converts to (its name is the type as it is written, "operator T"). The slot of
-// the primary table that row G45 gives an override is held against this, so that it takes no function there which
-// the looser comparison of the other searches would take for the same (next-targets, row G49)
-bool overridesExactly(const Symbol* m, const Symbol* v)
+// whether m, a member function of a class, overrides v, a virtual function of a base, as far as their declarations
+// tell (10.3/2): a destructor overrides a destructor; a constructor overrides nothing, though a base's function may
+// have the class's name (struct P1 { virtual int J(); }; struct J : P1 { J(); }); a conversion function overrides
+// one that converts to the same type, however the type is written (its name is the type as written: "operator T"
+// with two typedefs T is two functions, operator I1 with I1 a typedef of int overrides operator int); any other
+// function one of its name; and the signatures are the same (sameSignature). Row G49: every search for overridden
+// functions holds to this one test (row G45's narrower one for the slot of the table at 0 is folded into it)
+bool overridesFunction(const Symbol* m, const Symbol* v)
 {
-    if (!m || !v || v->isDestructor || v->isConstructor || v->name != m->name || !sameSignature(v->type, m->type)) return false;
-    for (size_t i = 0; i < m->type->params.size(); ++i) {
-        const Type* x = m->type->params[i]; const Type* y = v->type->params[i];
-        if (x != y && (x->kind != y->kind || x->inner != y->inner || x->decl != y->decl || x->memberClass != y->memberClass)) return false;
-    }
-    return m->isConversion == v->isConversion && (!m->isConversion || m->type->inner == v->type->inner);
+    if (!m || !v || !m->type || !v->type) return false;
+    if (m->isDestructor || v->isDestructor) return m->isDestructor && v->isDestructor;
+    if (m->isConstructor || v->isConstructor) return false;
+    if (m->isConversion || v->isConversion) return m->isConversion && v->isConversion && m->type->inner == v->type->inner && sameSignature(v->type, m->type);
+    return v->name == m->name && sameSignature(v->type, m->type);
+}
+// whether the member function f was declared volatile: Sema keeps no volatile on a member function's type (row G42),
+// so the declaration says it
+bool declaredVolatile(const Symbol* f)
+{
+    const cxx::Decl* d = f ? f->declAst : 0;
+    if (!d) return false;
+    if (d->kind == cxx::Decl::Function) { const cxx::DeclaratorPart* p = d->declarator ? d->declarator->functionPart() : 0; return p && p->isVolatile; }
+    for (size_t k = 0; k < d->declarators.size(); ++k)
+        if (d->declarators[k].decl && d->declarators[k].decl->semaSym == f) { const cxx::DeclaratorPart* p = d->declarators[k].decl->functionPart(); return p && p->isVolatile; }
+    return false;
 }
 
 // the move of a covariant result from the class overrider m returns (a pointer or reference to) to the one root,
@@ -1456,17 +1516,26 @@ int returnAdjustment(const Symbol* m, const Symbol* root)
     return -1;
 }
 
+// whether two parameter types are one type once their top-level const and volatile are left out (8.3.5/3): the
+// parts of the type's interning key but those two, so that f(const CA) and f(const CB) are two functions and
+// k(int* const) and k(int*) one (row G49; before, a parameter with a top-level cv was held by its kind alone). A
+// dependent type with a cv-qualifier is still held by its kind: the template parameter of an out-of-line
+// definition is another symbol than the one of the declaration in the class
+bool sameParameterType(const Type* x, const Type* y)
+{
+    if (x == y) return true;
+    if (!x || !y || x->kind != y->kind) return false;
+    if (x->kind == Type::Dependent) return x->isConst || x->isVolatile || y->isConst || y->isVolatile;
+    return x->inner == y->inner && x->arraySize == y->arraySize && x->params == y->params && x->variadic == y->variadic &&
+           x->constMethod == y->constMethod && x->decl == y->decl && x->memberClass == y->memberClass;
+}
+
 bool sameSignature(const Type* a, const Type* b)
 {
     if (!a || !b || a->kind != Type::Function || b->kind != Type::Function) return false;
     if (a->params.size() != b->params.size() || a->variadic != b->variadic || a->constMethod != b->constMethod) return false;
     for (size_t i = 0; i < a->params.size(); ++i) {
-        const Type* x = a->params[i]; const Type* y = b->params[i];
-        // top-level cv of parameters does not take part in the signature
-        if (x->kind != Type::Reference && x->kind != Type::Pointer) { if (x->isConst || x->isVolatile) x = 0; }
-        if (y->kind != Type::Reference && y->kind != Type::Pointer) { if (y->isConst || y->isVolatile) y = 0; }
-        if (x && y && x != y) return false;
-        if ((!x || !y) && a->params[i]->kind != b->params[i]->kind) return false;
+        if (!sameParameterType(a->params[i], b->params[i])) return false;
     }
     return true;
 }
@@ -1634,6 +1703,16 @@ Symbol* Sema::declareFunction(cxx::Decl* d, cxx::Declarator* dcl, const cxx::Dec
     } else if (n.parts.size() > 1 && target->kind == Scope::Class) {
         error(dcl->loc, "S116", "'" + n.text() + "' is not a member of its class");
     }
+    // a member function hides the function of its name and parameter types that a using-declaration brought into the
+    // class before it (7.3.3/12): lookup finds the member alone (row G50; the other order in the using-declaration)
+    const cxx::DeclaratorPart* fpart = dcl->functionPart();
+    if (owner && target->kind == Scope::Class && target->owner == owner && n.parts.size() == 1 && !spec.isFriend && !(fpart && fpart->isVolatile)) {
+        std::map<std::string, std::vector<Symbol*> >::iterator it = target->names.find(name);
+        for (size_t i = it == target->names.end() ? 0 : it->second.size(); i > 0; --i) {
+            Symbol* e = it->second[i - 1];
+            if (e->kind == Symbol::Function && e->ownerClass && e->ownerClass != owner && sameSignature(e->type, ft) && !declaredVolatile(e)) it->second.erase(it->second.begin() + static_cast<std::ptrdiff_t>(i - 1));
+        }
+    }
     Symbol* fn = m_prog.newSymbol(Symbol::Function, name, target);
     fn->loc = dcl->loc; fn->access = access; fn->type = ft; fn->params = params; fn->declAst = d; fn->ownerClass = owner;
     fn->isStatic = spec.isStatic; fn->isExtern = spec.isExtern; fn->isExplicit = spec.isExplicit;
@@ -1783,6 +1862,7 @@ void Sema::declareSimple(cxx::Decl* d, Scope* in, cxx::Access access)
             Scope* q = scopeForQualifier(dcl->name, in);
             if (q) { std::vector<Symbol*> out; if (q->kind == Scope::Class) lookupMember(q->owner, name, out); for (size_t k = 0; k < out.size() && !var; ++k) if (out[k]->kind == Symbol::Variable) var = out[k]; }
             if (!var) { error(dcl->loc, "S116", "'" + dcl->name.text() + "' is not a static member of its class"); continue; }
+            if (!var->isDefinition) var->defOrder = ++m_varOrder;   // its place among the definitions (row G96)
             var->isDefinition = true;
             if (var->type && var->type->kind == Type::Array && var->type->arraySize < 0 && t->kind == Type::Array) var->type = t;
         } else {
@@ -1806,7 +1886,13 @@ void Sema::declareSimple(cxx::Decl* d, Scope* in, cxx::Access access)
                 ++m_stats.variables;
             }
             // a static data member's declaration in its class is not its definition (9.4.2/2): the out-of-class one is
-            var->isDefinition = var->isDefinition || (!d->spec.isExtern && !(var->isMember && var->isStatic));
+            // (a definition's place among the unit's orders the dynamic initialisers, 3.6.2/1; row G96: the first
+            // declaration's place was taken)
+            // An extern declaration with an initialiser is a definition (3.1/2; row G97: "extern const int k = 3;"
+            // was never emitted)
+            const bool defines = (!d->spec.isExtern || id.init.kind != cxx::Initializer::None) && !(var->isMember && var->isStatic);
+            if (!var->isDefinition && defines && in->isNamespaceLike()) var->defOrder = ++m_varOrder;
+            var->isDefinition = var->isDefinition || defines;
         }
         dcl->semaSym = var;
         if (var->nestedArrays.empty()) var->nestedArrays = typeArrays;
@@ -2122,6 +2208,7 @@ void Sema::declareStaticMemberSpecialization(cxx::Decl* d, cxx::Decl* inner, cxx
     // the initialiser the instantiation got from the template is dropped for this one
     for (size_t i = 0; i < m_pending.size(); ++i) if (m_pending[i].fn == var) { m_pending.erase(m_pending.begin() + static_cast<std::ptrdiff_t>(i)); --i; }
     var->hasConstValue = false;
+    if (defines) var->defOrder = ++m_varOrder;   // row G96
     var->isDefinition = defines;
     var->init = defines && !id.init.args.empty() ? id.init.args[0] : 0;
     var->declAst = inner; var->loc = dcl->loc;
@@ -2416,7 +2503,7 @@ void Sema::explicitlyInstantiateMembers(Symbol* cls, int depth)
     if (!cls->members || depth > 32) return;
     for (size_t i = 0; i < cls->members->order.size(); ++i) {
         Symbol* m = cls->members->order[i];
-        if (m->kind == Symbol::Function && !m->isImplicit) explicitlyInstantiate(m);
+        if (m->kind == Symbol::Function && !m->isImplicit && m->ownerClass == cls) explicitlyInstantiate(m);   // (not a base's a using-declaration names)
         else if (m->kind == Symbol::Class && m->isDefinition && m->members && m->members->owner == m && m->scope == cls->members) explicitlyInstantiateMembers(m, depth + 1);
     }
 }
@@ -2600,7 +2687,7 @@ void Sema::layoutClass(Symbol* cls)
     bool ownVirtuals = false, newVirtuals = false;
     for (size_t i = 0; i < cls->members->order.size(); ++i) {
         Symbol* m = cls->members->order[i];
-        if (m->kind != Symbol::Function || !m->isVirtual) continue;
+        if (m->kind != Symbol::Function || !m->isVirtual || m->ownerClass != cls) continue;   // (not one a using-declaration names)
         ownVirtuals = true;
         if (!overridesAny(m, cls)) newVirtuals = true;
     }
@@ -2630,7 +2717,7 @@ void Sema::layoutClass(Symbol* cls)
             for (size_t k = 0; k < bc->vbases.size() && k < bc->vtordisp.size(); ++k) if (bc->vbases[k] == vb && bc->vtordisp[k]) need = true;
         }
         if (!need && (cls->hasUserCtor || cls->hasCopyCtor || cls->hasDtor))
-            for (size_t i = 0; i < cls->members->order.size() && !need; ++i) if (overridesFunctionOf(cls->members->order[i], vb)) need = true;
+            for (size_t i = 0; i < cls->members->order.size() && !need; ++i) if (cls->members->order[i]->ownerClass == cls && overridesFunctionOf(cls->members->order[i], vb)) need = true;
         vtordisps[v] = need;
     }
     // the members in declaration order, unnamed bit-fields included
@@ -2873,8 +2960,12 @@ void Sema::completeClass(Symbol* cls)
     for (size_t i = 0; i < cls->members->order.size(); ++i) {
         Symbol* m = cls->members->order[i];
         if (m->kind != Symbol::Function || m->isStatic) continue;
-        // cl groups overloads where the name is first declared, a non-virtual declaration included
+        // cl groups overloads where the name is first declared, a non-virtual declaration and a using-declaration
+        // included
         if (firstOfName.find(m->name) == firstOfName.end()) firstOfName[m->name] = i;
+        // a function a using-declaration names is the base's: it overrides nothing, and its slots stay the base's
+        // (7.3.3/12, 10.3/2; row G50)
+        if (m->ownerClass != cls) continue;
         // does it override a virtual function of a base? Every slot of the bases' tables is searched, not the
         // names lookup finds: a middle class may hide an overload it does not override (YB::f(double) over
         // YA::f(int), YA::f(double): YC::f(int) still overrides YA::f(int))
@@ -2887,7 +2978,7 @@ void Sema::completeClass(Symbol* cls)
                 const std::vector<Symbol*>& fns = bc->vftables.empty() ? bc->vtable : bc->vftables[t].fns;
                 for (size_t k = 0; k < fns.size() && !over; ++k) {
                     Symbol* v = fns[k];
-                    if (v && (m->isDestructor ? v->isDestructor : (!v->isDestructor && v->name == m->name && sameSignature(v->type, m->type)))) over = v;
+                    if (v && overridesFunction(m, v)) over = v;
                 }
             }
         }
@@ -2895,10 +2986,14 @@ void Sema::completeClass(Symbol* cls)
         if (!m->isVirtual) continue;
         // the slots m overrides, in the primary table (0) and the secondary ones; m is reached through the first of
         // them (lowest offset) and then expects this at that vfptr (MSVC's this adjustor)
+        // Every slot of the primary table that holds the function counts, as in the other tables: a covariant override
+        // whose result moves has a slot of its own beside the one with the return thunk, and a class that overrides
+        // it again takes both (B : A { Y* g(); } over A::g returning X*, X at 4 in Y; C : B { Y* g(); } holds C::g in
+        // B's own slot, the return thunk in A's; row G46)
         std::vector<std::pair<size_t, size_t> > hits;
         for (size_t s = 0; s < cls->vtable.size(); ++s) {
             Symbol* v = cls->vtable[s];
-            if (v == over || (over && v->overrides && v->name == m->name && sameSignature(v->type, m->type)) || (m->isDestructor && v->isDestructor)) { hits.push_back(std::make_pair(static_cast<size_t>(0), s)); break; }
+            if (v == over || (over && v->overrides && overridesFunction(m, v)) || (m->isDestructor && v->isDestructor)) hits.push_back(std::make_pair(static_cast<size_t>(0), s));
         }
         // "over" is the first function found in the order the bases are named: one of another base when a virtual base,
         // or a base whose only vfptr lies in its virtual base, is named before the primary base. The function of the
@@ -2906,11 +3001,11 @@ void Sema::completeClass(Symbol* cls)
         // overrides P1::r in the table at 0 as well as VR::r, and is reached there with this at the object; row G45)
         if (hits.empty() && m->ownerClass == cls && !m->isConstructor && !m->isDestructor)
             for (size_t s = 0; s < cls->vtable.size(); ++s)
-                if (overridesExactly(m, cls->vtable[s])) { hits.push_back(std::make_pair(static_cast<size_t>(0), s)); break; }
+                if (overridesFunction(m, cls->vtable[s])) { hits.push_back(std::make_pair(static_cast<size_t>(0), s)); break; }
         for (size_t t = 1; t < tables.size(); ++t)
             for (size_t s = 0; s < tables[t].fns.size(); ++s) {
                 Symbol* v = tables[t].fns[s];
-                if (m->isDestructor ? v->isDestructor : (!v->isDestructor && v->name == m->name && sameSignature(v->type, m->type))) hits.push_back(std::make_pair(t, s));
+                if (overridesFunction(m, v)) hits.push_back(std::make_pair(t, s));
             }
         size_t first = hits.empty() ? 0 : hits[0].first;
         for (size_t h = 0; h < hits.size(); ++h) if (tables[hits[h].first].offset < tables[first].offset) first = hits[h].first;
@@ -2957,11 +3052,15 @@ void Sema::completeClass(Symbol* cls)
             // the same for a slot of a table inside a virtual base whose function returns m's type: one a base appended
             // there (cl: CV2 : CV { Y* get(); } takes the slot CV appended to VB's table, with the vtordisp thunk, and
             // VB's own slot the return thunk; no slot of its own)
+            // and for a slot of the first table m overrides in when that is not the one at 0 (cl: C : B { Y* g(); }
+            // with B : P, A { Y* g(); } holds C::g in the slot B appended to A's table, the return thunk in A's own;
+            // E : P, A2, A1 { Y* g(); } over A2::g returning Y* takes A2's slot, and A1's table the adjustor to the
+            // return thunk and, last, the adjustor to E::g; row G46)
             size_t direct = hits.size();
             for (int pass = 0; pass < 2 && direct == hits.size(); ++pass)
                 for (size_t h = 0; h < hits.size(); ++h) {
                     const size_t t = hits[h].first, s = hits[h].second;
-                    if (pass == 0 ? t != 0 : (t == 0 || !tables[t].vbase)) continue;
+                    if (pass == 0 ? t != 0 : (t == 0 || (!tables[t].vbase && t != first))) continue;
                     Symbol* root = tables[t].returnOf[s] ? tables[t].returnOf[s] : t == 0 ? cls->vtable[s] : tables[t].fns[s];
                     if (root && root->type && m->type && root->type->kind == Type::Function && m->type->kind == Type::Function && root->type->inner == m->type->inner) { direct = h; break; }
                 }
@@ -2979,7 +3078,16 @@ void Sema::completeClass(Symbol* cls)
                 tables[td].thunks[s0] = 0; tables[td].returnOf[s0] = 0; tables[td].returnAdjust[s0] = 0;
                 m->vtableSlot = static_cast<int>(s0);
                 placed = true;
-                if (firstAdj < tables.size() && firstAdj > 0 && firstAdj != td) {
+                // (not where that table has a slot whose function returns m's type already: a base's own slot of a
+                // covariant override, which takes the adjustor to m; G7 : P, A2, B { Y* g(); } with B : A { Y* g(); })
+                bool returnsOwn = false;
+                for (size_t h = 0; h < hits.size() && firstAdj < tables.size(); ++h) {
+                    if (h == direct || hits[h].first != firstAdj) continue;
+                    const VfTable& v = tables[firstAdj];
+                    Symbol* root = v.returnOf[hits[h].second] ? v.returnOf[hits[h].second] : firstAdj == 0 ? cls->vtable[hits[h].second] : v.fns[hits[h].second];
+                    if (root && root->type && root->type->kind == Type::Function && root->type->inner == m->type->inner) returnsOwn = true;
+                }
+                if (firstAdj < tables.size() && firstAdj > 0 && firstAdj != td && !returnsOwn) {
                     VfTable& own = tables[firstAdj];
                     own.fns.push_back(m); own.thunks.push_back(own.offset - m->thisAdjust); own.returnOf.push_back(0); own.returnAdjust.push_back(0);
                     if (own.vbase) { own.slotClass.resize(own.fns.size() - 1, 0); own.slotClass.push_back(cls); }
@@ -3074,7 +3182,7 @@ const Type* Sema::instantiateClassTemplate(Symbol* tmpl, const std::vector<cxx::
             const cxx::TemplateParam* p = tmpl->templateAst->templateParams[i];
             Scope* tmp = m_prog.newScope(Scope::Instantiation, tmpl->scope, tmpl);
             for (size_t k = 0; k < i; ++k) { Symbol* b = m_prog.newSymbol(types[k] ? Symbol::Typedef : Symbol::Enumerator, tmpl->templateParams[k]->name, tmp); if (types[k]) b->type = types[k]; else if (k < syms.size() && syms[k]) bindMemberArg(b, syms[k]); else { b->type = valueParamType(tmpl->templateParams[k]); b->hasConstValue = true; b->constValue = ints[k]; } }
-            if (p->kind == cxx::TemplateParam::Type && p->defaultType) { const Type* t = applyDeclarator(typeOf(p->defaultType->spec, tmp), *p->defaultType->decl, tmp, 0); types.push_back(t); ints.push_back(0); syms.push_back(0); key = key.substr(0, key.size() - 1) + (types.size() > 1 ? ", " : "") + t->text() + ">"; }
+            if (p->kind == cxx::TemplateParam::Type && p->defaultType) { const Type* t = m_types.plainFunction(applyDeclarator(typeOf(p->defaultType->spec, tmp), *p->defaultType->decl, tmp, 0)); types.push_back(t); ints.push_back(0); syms.push_back(0); key = key.substr(0, key.size() - 1) + (types.size() > 1 ? ", " : "") + t->text() + ">"; }
             else if (p->kind == cxx::TemplateParam::NonType && p->nonType && p->nonType->defaultValue) { int64 v; expr(p->nonType->defaultValue, tmp); if (!constantValue(p->nonType->defaultValue, v)) v = 0; else v = exprConstantIn(p->nonType->defaultValue, valueParamType(tmpl->templateParams[i])); types.push_back(0); ints.push_back(v); syms.push_back(0); std::ostringstream s; s << v; key = key.substr(0, key.size() - 1) + (types.size() > 1 ? ", " : "") + s.str() + ">"; }
             else { error(loc, "S111", "too few template arguments for '" + tmpl->name + "'"); return m_types.error(); }
         }

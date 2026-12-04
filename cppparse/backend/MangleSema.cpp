@@ -298,6 +298,9 @@ std::string SemaMangler::resultType(const sema::Type* t)
 // a cv-qualified non-pointer template argument is escaped: pair<const string, int> -> "$$CBVstring@std@@H"
 std::string SemaMangler::templateArgType(const sema::Type* t)
 {
+    // an array type is cl's "$$B" and the array's code, not the const pointer a parameter of that type would be:
+    // W<int[4]> is ?$W@$$BY03H@ (row G36: it was QEAH, the name of W<int* const>), W<const int[7]> $$BY06$$CBH
+    if (t && t->kind == sema::Type::Array) return "$$B" + arrayCode(t);
     if (t && !isPointerLike(t) && (t->isConst || t->isVolatile)) return "$$C" + cvCode(t) + type(t);
     return type(t);
 }
@@ -327,6 +330,7 @@ std::string SemaMangler::paramList(const sema::Type* fn, const sema::Symbol* dec
     for (size_t i = 0; i < fn->params.size(); ++i) {
         const sema::Type* pt = fn->params[i];
         bool asArray = false;
+        char written = 0;   // the top-level cv a nested function type's pointer parameter was written with (2, 4)
         if (decl) {
             const sema::Symbol* ps = i < decl->params.size() ? decl->params[i] : 0;
             asArray = ps && ps->declaredArray;
@@ -335,13 +339,17 @@ std::string SemaMangler::paramList(const sema::Type* fn, const sema::Symbol* dec
             m_nestedNext = 0;
         } else if (m_nested) {
             // a parameter of a function type inside the declared function's parameter ("int (*cb)(int[3])")
-            asArray = m_nestedNext < m_nested->size() && (*m_nested)[m_nestedNext] != 0;
+            written = m_nestedNext < m_nested->size() ? (*m_nested)[m_nestedNext] : 0;
+            asArray = (written & 1) != 0;
             ++m_nestedNext;
         }
-        if (asArray && pt && pt->kind == sema::Type::Pointer && !pt->isConst) {
-            sema::Type asConst = *pt;
-            asConst.isConst = true;
-            s += paramType(&asConst);
+        // cl decorates a parameter of a function type inside a type with the cv it was written with (row G60:
+        // "int (*fp)(int* const)" is P6AHQEAH@Z, though the type is "int (*)(int*)")
+        if (pt && pt->kind == sema::Type::Pointer && ((asArray && !pt->isConst) || ((written & 2) && !pt->isConst) || ((written & 4) && !pt->isVolatile))) {
+            sema::Type asWritten = *pt;
+            asWritten.isConst = pt->isConst || asArray || (written & 2) != 0;
+            asWritten.isVolatile = pt->isVolatile || (written & 4) != 0;
+            s += paramType(&asWritten);
         } else s += paramType(pt);
         if (decl) m_nested = 0;
     }

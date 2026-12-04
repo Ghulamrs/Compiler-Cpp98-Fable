@@ -1482,6 +1482,87 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
             else { Write-Host "  FAIL vbase-first.cpp (-O0): $($vfDiff.Count) vftable(s) differ from cl's, $vfSame are the same:"; $vfDiff | Select-Object -First 8 | ForEach-Object { Write-Host "         $_" }; $failed++ }
         }
     }
+    # the files of rows that were wrong code against cl, each built by cl (the reference, /Od) and by cppparse at -O0
+    # and -O2 in each of the three exception models: the programs print the same lines, and every vftable of cl's
+    # listing is in cppparse's -O0 listing with the same slots. Per file: the name, the lines cl's build prints at
+    # least, the vftables at least, what it holds
+    $againstCl = @(
+        @("object-call.cpp", 20, 20, "operator() on an object a pointer or a reference to a base names calls the final overrider (G51)"),
+        @("using-virtual.cpp", 18, 40, "a using-declaration of a base's virtual function overrides nothing, a member of its signature hides it (G50)"),
+        @("covariant-again.cpp", 18, 60, "a moved covariant override overridden again takes every slot that holds it (G46)"),
+        @("override-signature.cpp", 10, 20, "parameters compared without their top-level cv; conversion functions by type, constructors never override (G49)"),
+        @("const-object.cpp", 14, 2, "the const of a named object, of a member named alone and of the implicit this chooses the const overload (G52)"),
+        @("static-object.cpp", 60, 2, "the object expression of a static member's access is evaluated; a static member function named through an object is the function (G54)"),
+        @("fnptr-param-cv.cpp", 9, 2, "a function type inside a type has no top-level cv on its parameters; overrides and redeclarations across the spellings (G60)"),
+        @("conv-bases.cpp", 16, 2, "the conversion functions of the bases are candidates beside the class's own; using B::operator int (G58)"),
+        @("array-targ.cpp", 11, 8, "an array type as a template argument is decorated as cl's `$`$BY03H, its classes' vftables by their names (G36)"),
+        @("cond-function.cpp", 69, 2, "a conditional expression whose arms are functions of one type is the chosen function: called, passed, bound, compared (G72)"),
+        @("memptr-fnptr.cpp", 23, 2, "a call through a pointer to a data member of function pointer type calls the member's value (G79)"),
+        @("logic-phi.cpp", 17, 2, "a phi keeps no value of a block that no longer branches to it: || after && on a class object, loops whose continue is folded (G85)"),
+        @("cond-decl-conv.cpp", 22, 2, "a condition of if, while or for that declares a class variable converts it as if (x) does (G82)"),
+        @("conv-const.cpp", 14, 2, "a conversion function is chosen by the const of its object: const objects take const ones, a non-const object a non-const one of the same class (G67)"),
+        @("copy-const.cpp", 17, 2, "copy-initialisation chooses the copy constructor by the cv of the object copied: V(const V&) for a const object, V(V&) before it otherwise (G68)"),
+        @("cast-conv-ref.cpp", 29, 2, "a cast to a reference through a conversion function that returns one is the reference it returns; a const int& bound to operator int&() (G73, G90)"),
+        @("static-init-effects.cpp", 22, 2, "a static initialiser reaching a constant through an object that does more than read is a dynamic initialisation: sideP() is called (G70)"),
+        @("function-lvalue.cpp", 43, 2, "the value of an lvalue of function type is its address: a call's reference result, a cast to a function reference, a comma expression, *fp, a reference member (G86)"),
+        @("switch-class.cpp", 20, 2, "a switch's condition of class type is converted by its conversion function to an integral type, declared or not: a base's, const and non-const, switch (d) (G87)"),
+        @("cast-conv-temp.cpp", 22, 2, "a cast to a const reference through a conversion function by value or to another type refers to a temporary of the result; a mem-initialiser through operator int&() (G94)"),
+        @("copy-implicit.cpp", 16, 2, "an implicit copy constructor, a catch by value and a ThrowInfo choose the copy constructor by the cv of the object copied (G92)"),
+        @("conv-derived.cpp", 8, 2, "of a non-const object a non-const conversion function to a derived class beats a const one to the class itself (G91)"),
+        @("float-const-effects.cpp", 20, 2, "a floating constant reached through an object evaluates the object: sideP()->kc / 2.0 calls sideP (G95)"),
+        @("init-order.cpp", 20, 2, "the dynamic initialisers run in the order of the definitions, not of the first declarations (G96)"),
+        @("extern-const-def.cpp", 9, 2, "a declaration with extern and an initialiser is a definition: extern const int k = 3; is emitted (G97)"),
+        @("member-array2d.cpp", 14, 2, "a member array of arrays of a class type is built by its class's constructor, implicit or not, copied and destroyed: V x[2][2] (G106)")
+    )
+    foreach ($ac in $againstCl) {
+        $acFile = $ac[0]; $acBase = [IO.Path]::GetFileNameWithoutExtension($acFile) -replace '-', '_'
+        $clOut = & $cl /nologo /c /EHsc /W3 /Od /FAs "/Faout\x64\${acBase}_cl.asm" "/Foout\x64\${acBase}_cl.obj" "..\examples\sample-front\$acFile" 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { Write-Host $clOut; throw "cl could not compile sample-front\$acFile" }
+        $clOut = Link-Program @("out\x64\${acBase}_cl.obj") "out\x64\${acBase}_cl.exe" | Out-String
+        if ($LASTEXITCODE -ne 0) { Write-Host $clOut; throw "cl's object of sample-front\$acFile does not link" }
+        $wantAc = ((& ".\out\x64\${acBase}_cl.exe" 2>&1 | Out-String) -replace "`r", "")
+        $acLines = @($wantAc -split "`n" | Where-Object { $_.Trim() }).Count
+        if ($LASTEXITCODE -ne 0 -or $acLines -lt $ac[1]) { Write-Host "  FAIL ${acFile}: cl's build exits with $LASTEXITCODE and prints $acLines lines"; $failed++; continue }
+        foreach ($lvl in @(0, 2)) {
+            $sameIn = @()
+            foreach ($eh in @("table", "sjlj", "cl")) {
+                $nm = "${acBase}_${lvl}_$eh"
+                Remove-Item "out\x64\${nm}6.obj", "out\x64\${nm}6.asm" -ErrorAction SilentlyContinue
+                $eap = $ErrorActionPreference; $ErrorActionPreference = "SilentlyContinue"
+                $c6 = & $exe --compile6 "-O$lvl" "--eh=$eh" --obj --msvc-mangling -I ..\include -o out\x64 -n $nm "..\examples\sample-front\$acFile" 2>&1 | Out-String
+                $rc = $LASTEXITCODE; $ErrorActionPreference = $eap
+                if ($rc -ne 0 -or -not (Test-Path "out\x64\${nm}6.obj")) { Write-Host "  FAIL --compile6 of sample-front\$acFile at -O$lvl --eh=${eh}:"; Write-Host ($c6 -split "`n" | Where-Object { $_ -match 'error' } | Select-Object -First 6); $failed++; continue }
+                $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
+                if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
+                $got = ((& ".\out\x64\${nm}.exe" 2>&1 | Out-String) -replace "`r", "")
+                if ($LASTEXITCODE -eq 0 -and $got -eq $wantAc) { $sameIn += $eh; continue }
+                Write-Host "  FAIL $acFile (-O$lvl --eh=$eh, exit $LASTEXITCODE) differs from cl's build:"
+                $wantL = $wantAc -split "`n"; $gotL = $got -split "`n"; $shown = 0
+                for ($li = 0; $li -lt [Math]::Max($wantL.Count, $gotL.Count) -and $shown -lt 8; $li++) { if ($wantL[$li] -ne $gotL[$li]) { Write-Host "         cl:       $($wantL[$li])"; Write-Host "         cppparse: $($gotL[$li])"; $shown++ } }
+                $failed++
+            }
+            if ($sameIn.Count -eq 3) { Write-Host "  ok   $acFile (-O$lvl): $($ac[3]); prints what cl's build prints in the models $($sameIn -join ', ') ($acLines lines)" }
+        }
+        if (Test-Path "out\x64\${acBase}_0_table6.asm") {
+            $clVf = Get-VfTables "out\x64\${acBase}_cl.asm"; $ourVf = Get-VfTables "out\x64\${acBase}_0_table6.asm"
+            $vfDiff = @(); $vfSame = 0
+            foreach ($k in ($clVf.Keys | Sort-Object)) {
+                if (-not $ourVf.ContainsKey($k)) { $vfDiff += "$k is not in cppparse's listing"; continue }
+                $slotsCl = $clVf[$k] -join ' '; $slotsOur = $ourVf[$k] -join ' '
+                if ($slotsCl -eq $slotsOur) { $vfSame++ } else { $vfDiff += "${k}: cl [$slotsCl], cppparse [$slotsOur]" }
+            }
+            if ($vfDiff.Count -eq 0 -and $vfSame -ge $ac[2]) { Write-Host "  ok   $acFile (-O0): the $vfSame vftables hold what cl's hold, slot for slot, adjustor thunks included" }
+            else { Write-Host "  FAIL $acFile (-O0): $($vfDiff.Count) vftable(s) differ from cl's, $vfSame are the same:"; $vfDiff | Select-Object -First 8 | ForEach-Object { Write-Host "         $_" }; $failed++ }
+        }
+    }
+    # a function type inside a type, decorated as cl decorates it (fnptr-param-cv.cpp, row G60): a parameter with the
+    # cv its own parameter was written with, a template argument without, a back-reference, a typedef-declared function
+    $fpCl = if (Test-Path "out\x64\fnptr_param_cv_cl.asm") { Get-Content "out\x64\fnptr_param_cv_cl.asm" -Raw } else { "" }
+    $fpOur = if (Test-Path "out\x64\fnptr_param_cv_0_table6.asm") { Get-Content "out\x64\fnptr_param_cv_0_table6.asm" -Raw } else { "" }
+    $fpNames = @('?f2@@YAHP6AHQEAH@Z@Z PROC', '?g@D@@UEAAHP6AHPEAH@Z@Z PROC', '?f6@@YAHP6AHQEAH@Z1@Z PROC', '?w@?$W@P6AHPEAH@Z@@SAHXZ PROC', '?a1@@YAHQEAH@Z PROC', '?s@T@@SAHQEAH@Z PROC', '?gv2@@3P6AHQEAH@ZEA')
+    $fpMissing = @($fpNames | Where-Object { -not $fpCl.Contains($_) -or -not $fpOur.Contains($_) })
+    if ($fpMissing.Count -eq 0) { Write-Host "  ok   fnptr-param-cv.cpp (-O0): $($fpNames.Count) decorated names of function types inside types are in cl's listing and in cppparse's" }
+    else { Write-Host "  FAIL fnptr-param-cv.cpp (-O0): not in both listings: $($fpMissing -join ', ')"; $failed++ }
     # a pointer and a reference to an array in a function's decorated name, as cl's (front2.cpp tiarray::byPtr, byRef)
     $asmF2 = if (Test-Path "out\x64\front2_06.asm") { Get-Content "out\x64\front2_06.asm" -Raw } else { "" }
     if ($asmF2.Contains('?byPtr@tiarray@@YAHPEAY02H@Z PROC') -and $asmF2.Contains('?byRef@tiarray@@YAHAEAY01$$CBH@Z PROC')) { Write-Host "  ok   front2.cpp (-O0): a pointer and a reference to an array decorate as cl's (PEAY02H, AEAY01`$`$CBH)" }

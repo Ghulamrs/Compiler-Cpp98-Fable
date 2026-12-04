@@ -68,6 +68,7 @@ public:
     const Type* qualified(const Type* t, bool isConst, bool isVolatile);   // adds qualifiers (never removes)
     const Type* unqualified(const Type* t);
     const Type* pointer(const Type* to);
+    const Type* plainFunction(const Type* f);   // a function type without its parameters' top-level cv (row G60)
     const Type* reference(const Type* to);
     const Type* array(const Type* of, long size);
     const Type* function(const Type* ret, const std::vector<const Type*>& params, bool variadic, bool constMethod);
@@ -267,7 +268,8 @@ struct Symbol {
     // class: the size of a pointer to member of it was needed while it was incomplete (TypeTable::sizeOf); cl
     // decides the inheritance model there and keeps the unspecified one (data 12, functions 24) once it is defined
     bool          memberPointerUnspecified;
-    int           defOrder;               // class: the order its definition began in (0: inside a function body)
+    int           defOrder;               // class: the order its definition began in (0: inside a function body); a variable
+                                          // of static storage: the order of its definition among the unit's (row G96)
     // access control (clause 11): the friends of a class (functions and classes; the friend declarations of a
     // template's definition are repeated in each instantiation); friendsUnknown when a friend declaration could
     // not be resolved (a template, a function of another scope): then nothing of the class is checked
@@ -358,7 +360,8 @@ struct Conversion {
     bool        pointerToVoid;   // an object pointer converted to a (cv) void* (4.10/2), not a null pointer constant
     Rank        second;          // UserDefined: the rank of the standard conversion after the user conversion (13.3.3.2/3)
     Symbol*     function;        // the name of an overloaded function or a function template: the one of the target's type (13.4)
-    Conversion() : rank(None), userFunction(0), target(0), derivedToBase(false), qualification(false), pointerToVoid(false), second(Exact), function(0) {}
+    bool        tied;            // UserDefined to a non-class: another conversion function converts as well (13.3.3/2: ambiguous; row G88 does not diagnose it)
+    Conversion() : rank(None), userFunction(0), target(0), derivedToBase(false), qualification(false), pointerToVoid(false), second(Exact), function(0), tied(false) {}
 };
 
 class Sema {
@@ -520,6 +523,8 @@ private:
     const Type* exprCall(cxx::Expr* e, Scope* in);
     const Type* exprBinary(cxx::Expr* e, Scope* in);
     cxx::Expr*  boolContext(cxx::Expr* e, Scope* in);
+    cxx::Expr*  integralContext(cxx::Expr* e, Scope* in);
+    void        conditionDeclConversion(cxx::Stmt* s, Scope* in);
     cxx::Expr*  converted(cxx::Expr* e, const Conversion& c, Scope* in);
     void        promoteVariadic(std::vector<cxx::Expr*>& args, size_t firstArg, const Type* ft);
     const Type* exprUnary(cxx::Expr* e, Scope* in);
@@ -549,7 +554,11 @@ private:
     const Type* valueParamType(const Symbol* param) const { return param && param->type && param->type->isIntegral() ? m_types.unqualified(param->type) : m_types.basic(Type::Int); }
     Symbol* classOperator(const std::string& op, cxx::Expr* e, const std::vector<cxx::Expr*>& operands, Scope* in, const Type*& result);
     // explicitArgs: the template arguments written on the call (f<int>(x)), bound before deduction
-    Symbol* resolveOverload(const std::vector<Symbol*>& cands, const std::vector<cxx::Expr*>& args, size_t firstArg, cxx::Expr* thisExpr, Scope* in, const cxx::Loc& loc, const std::string& what, bool report, const std::vector<cxx::TemplateArg>* explicitArgs = 0);
+    Symbol* resolveOverload(const std::vector<Symbol*>& cands, const std::vector<cxx::Expr*>& args, size_t firstArg, cxx::Expr* thisExpr, Scope* in, const cxx::Loc& loc, const std::string& what, bool report, const std::vector<cxx::TemplateArg>* explicitArgs = 0, const Type* objectType = 0);
+    // the type of a data member named alone in a member function, this->m (const in a const member function)
+    const Type* implicitMemberType(const Symbol* s);
+    // the conversion functions of a class and of its bases that are not hidden, the class's own first (row G58)
+    void conversionFunctions(Symbol* cls, std::vector<const Type*> hidden, std::vector<Symbol*>& out, int depth);
     Conversion convert(cxx::Expr* from, const Type* to, Scope* in);
     Conversion convertType(const Type* from, bool lvalue, bool nullConstant, const Type* to, Scope* in, bool allowUser);
     Symbol* instantiateFunctionTemplate(Symbol* tmpl, const std::vector<cxx::Expr*>& args, size_t firstArg, Scope* in, const cxx::Loc& loc, const std::vector<cxx::TemplateArg>* explicitArgs = 0);
@@ -588,6 +597,7 @@ private:
     std::set<Symbol*>          m_uninitCandidates;
     bool                       m_hasGoto;         // the body has a goto: no flow warnings
     int                        m_classOrder;      // class definitions begun so far in the declaration pass
+    int                        m_varOrder;        // definitions of variables of static storage so far (Symbol::defOrder, row G96)
     int                        m_bodyOrder;       // the order of the body being analysed (-1: declaration pass)
     int                        m_specOrder;       // explicit specialisations declared so far
     int                        m_bodySpecOrder;   // those declared before the body being analysed

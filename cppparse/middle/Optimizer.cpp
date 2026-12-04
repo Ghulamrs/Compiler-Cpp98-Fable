@@ -38,7 +38,9 @@ void countUses(const IrFunction& f, std::map<int, int>& uses)
                 if (f.blocks[b].insts[i].args[a].kind == IrOperand::Temp) uses[f.blocks[b].insts[i].args[a].id]++;
 }
 
-// removes the blocks whose keep entry is false and renumbers the rest (a stale block operand becomes block 0)
+// removes the blocks whose keep entry is false and renumbers the rest (a stale block operand becomes block 0); a
+// phi loses the values that came from a removed block (row G85: one of them was taken for the entry block's, so a
+// phi had two values from one predecessor and the copies of both were made, the later winning)
 int eraseBlocks(IrFunction& f, const std::vector<bool>& keep)
 {
     std::vector<int> remap(f.blocks.size(), -1);
@@ -52,6 +54,17 @@ int eraseBlocks(IrFunction& f, const std::vector<bool>& keep)
     if (removed == 0) return 0;
     for (size_t b = 0; b < kept.size(); ++b) {
         kept[b].id = static_cast<int>(b);
+        for (size_t i = 0; i < kept[b].insts.size(); ++i) {
+            IrInst& phi = kept[b].insts[i];
+            if (phi.op != IrInst::Phi) continue;
+            std::vector<IrOperand> live;
+            for (size_t x = 0; x + 1 < phi.args.size(); x += 2) {
+                const int old = phi.args[x + 1].kind == IrOperand::Block ? phi.args[x + 1].id : -1;
+                if (old >= 0 && static_cast<size_t>(old) < remap.size() && remap[static_cast<size_t>(old)] < 0) continue;
+                live.push_back(phi.args[x]); live.push_back(phi.args[x + 1]);
+            }
+            phi.args.swap(live);
+        }
         for (size_t i = 0; i < kept[b].insts.size(); ++i)
             for (size_t x = 0; x < kept[b].insts[i].args.size(); ++x)
                 if (kept[b].insts[i].args[x].kind == IrOperand::Block) {
@@ -722,6 +735,20 @@ int Optimizer::simplifyCfg(IrFunction& f)
 {
     int changes = 0;
     f.computeCfg();
+    // a phi loses the values of the blocks that no longer branch to its block (a condbr folded to br): SSA destruction
+    // would put their copies before that block's branch elsewhere, over a value still live there (row G85: a loop
+    // header's phi, written on the path that skips the continue)
+    for (size_t b = 0; b < f.blocks.size(); ++b) {
+        const std::vector<int>& preds = f.blocks[b].preds;
+        for (size_t i = 0; i < f.blocks[b].insts.size(); ++i) {
+            IrInst& phi = f.blocks[b].insts[i];
+            if (phi.op != IrInst::Phi) break;
+            std::vector<IrOperand> live;
+            for (size_t x = 0; x + 1 < phi.args.size(); x += 2)
+                if (phi.args[x + 1].kind != IrOperand::Block || std::find(preds.begin(), preds.end(), phi.args[x + 1].id) != preds.end()) { live.push_back(phi.args[x]); live.push_back(phi.args[x + 1]); }
+            if (live.size() != phi.args.size()) { phi.args.swap(live); ++changes; }
+        }
+    }
     // condbr with equal targets
     for (size_t b = 0; b < f.blocks.size(); ++b) {
         if (f.blocks[b].insts.empty()) continue;

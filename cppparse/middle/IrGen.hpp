@@ -130,6 +130,9 @@ private:
     // MSVC's virtual bases: base is reached through the virtual base at entry index of derived's vbtable (the
     // one at its vbptrOffset), then rest bytes further; toBase converts a non-null address either way
     bool virtualBasePath(sema::Symbol* derived, sema::Symbol* base, int& index, int& rest) const;
+    bool constantHasEffects(cxx::Expr* e, int depth) const;   // a folded constant whose object expression is evaluated (row G70)
+    bool convRefCast(cxx::Expr* cast, const sema::Type* castType) const;   // a reference cast bound to what its conversion function returns (row G73)
+    bool convTempCast(cxx::Expr* cast) const;   // a const reference cast bound to a temporary of its conversion function's result (row G94)
     bool isBaseOf(sema::Symbol* derived, sema::Symbol* base) const { int o = 0, i = 0, r = 0; return baseOffset(derived, base, o) || virtualBasePath(derived, base, i, r); }
     static bool hasVbases(const sema::Symbol* cls) { return cls && !cls->vbases.empty(); }
     int  toBase(int addr, sema::Symbol* derived, sema::Symbol* base, int line);
@@ -203,7 +206,10 @@ private:
     int  loadBits(const LValue& lv, const sema::Type* t, int line);
     void storeBits(const LValue& lv, int temp, const sema::Type* t, int line);
     int  bitConstant(uint64 v, const sema::Type* t, int line);
-    void copyConstruct(const sema::Type* t, int dst, int src, int line);
+    // srcType: the type of the object copied, whose cv chooses between the copy constructors (row G68); 0: the first
+    void copyConstruct(const sema::Type* t, int dst, int src, int line, const sema::Type* srcType = 0);
+    sema::Symbol* findCopyCtor(sema::Symbol* cls, const sema::Type* srcType) const;
+    bool constCopyable(sema::Symbol* cls, int depth) const;   // the copy constructor copies a const object (12.8/5, row G92)
     void copyAssign(const sema::Type* t, int dst, int src, int line);
     void constructDefault(const sema::Type* t, int addr, int line);
     // T() (C++03 8.5/5, as cl): zeroed unless a user-declared constructor builds it; complete false for a base
@@ -346,13 +352,15 @@ private:
     void   callArguments(sema::Symbol* fn, const sema::Type* ft, const std::vector<cxx::Expr*>& args, size_t firstArg, int phase, int line, std::vector<IrOperand>& out);
     bool   readsOnly(cxx::Expr* a, const sema::Type* pt) const;
     bool   pureExpr(cxx::Expr* e, int depth) const;
+    void   staticMemberObject(cxx::Expr* member);
+    void   constantEffects(cxx::Expr* e, int depth);
     int    emitCall(sema::Symbol* fn, int thisPtr, int sretAddr, const std::vector<IrOperand>& argOps, bool virtualCall, int vbFlag, int line);
     int    construct(sema::Symbol* ctor, int objAddr, const std::vector<cxx::Expr*>& args, size_t firstArg, int line);
     int    argument(cxx::Expr* a, const sema::Type* paramType, int line);
     void   stmt(cxx::Stmt* s);
     int    labelBlock(const std::string& name);
     void   localDecl(cxx::Decl* d);
-    int    conditionDecl(cxx::Decl* d, const sema::Type*& t, int line);
+    int    conditionDecl(cxx::Decl* d, const sema::Type*& t, int line, cxx::Expr* chosen = 0);
     void   declLoop(cxx::Stmt* s, int cb, int next, int xb, int line);
     void   initObject(const LValue& lv, const sema::Type* t, sema::Symbol* var, cxx::InitDeclarator& id, int line);
     void   abiResult(IrInst& r, int line);

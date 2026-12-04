@@ -392,6 +392,10 @@ Conversion Sema::convertType(const Type* from, bool lvalue, bool nullConstant, c
     }
     const Type* src = from->kind == Type::Reference ? from->inner : from;
     if (src->kind == Type::Array || src->kind == Type::Function) src = m_types.decay(src);
+    // a const class object: its conversion functions are candidates only when they are const ones, and of a
+    // non-const object a non-const one binds the implied object argument better (13.3.1.5, 13.3.1/4, 13.3.3.2/3;
+    // row G67: the non-const one was taken for a const object)
+    const bool srcConst = src->kind == Type::Class && src->isConst;
     src = m_types.unqualified(src);
     const Type* dst = m_types.unqualified(to);
     if (src == dst) { c.rank = Conversion::Exact; return c; }
@@ -412,16 +416,28 @@ Conversion Sema::convertType(const Type* from, bool lvalue, bool nullConstant, c
         if (src->kind == Type::Class && src->decl && src->decl->members) {
             // a conversion function of the source class (or of a base) to the target class, or to a class
             // derived from it (its result is then converted to the base)
-            for (size_t i = 0; i < src->decl->members->order.size(); ++i) {
-                Symbol* f = src->decl->members->order[i];
-                if (f->kind != Symbol::Function || !f->isConversion || !f->type || !f->type->inner) continue;
-                const Type* rt = m_types.unqualified(m_types.unref(f->type->inner));
-                if (rt == dst || (rt->kind == Type::Class && rt->decl && derivesFrom(rt->decl, dst->decl, 0))) { c.rank = Conversion::UserDefined; c.userFunction = f; c.second = rt == dst ? Conversion::Exact : Conversion::Standard; return c; }
+            // (those of the class and of its bases not hidden, row G58: one to the class itself before one to a
+            // derived class)
+            std::vector<Symbol*> cands;
+            conversionFunctions(src->decl, std::vector<const Type*>(), cands, 0);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    Symbol* f = cands[i];
+                    if (srcConst && !f->type->constMethod) continue;
+                    const Type* rt = m_types.unqualified(m_types.unref(f->type->inner));
+                    if (pass == 0 ? rt == dst : (rt->kind == Type::Class && rt->decl && rt != dst && derivesFrom(rt->decl, dst->decl, 0))) {
+                        // one that binds the object better: a non-const one for a non-const object, of two declared
+                        // in one class (across classes cl does not compare the binding of the object)
+                        if (c.userFunction && (srcConst || !c.userFunction->type->constMethod || f->type->constMethod || c.userFunction->ownerClass != f->ownerClass)) continue;
+                        c.rank = Conversion::UserDefined; c.userFunction = f; c.second = rt == dst ? Conversion::Exact : Conversion::Standard;
+                    }
+                }
+                // (the object's binding before the result, 13.3.3/1: of a non-const object a non-const function to
+                // a derived class beats a const one of the same class to the class itself; row G91: the first pass
+                // ended the search)
+                if (c.userFunction && (pass == 1 || srcConst || !c.userFunction->type->constMethod)) return c;
             }
-            for (size_t b = 0; b < src->decl->bases.size(); ++b) {
-                Conversion inner = convertType(m_types.classType(src->decl->bases[b].cls), lvalue, false, to, in, true);
-                if (inner.rank == Conversion::UserDefined && inner.userFunction && inner.userFunction->isConversion) return inner;
-            }
+            return c;
         }
         return c;
     }
@@ -429,18 +445,25 @@ Conversion Sema::convertType(const Type* from, bool lvalue, bool nullConstant, c
         if (!allowUser || !src->decl || !src->decl->members) return c;
         // conversion operator to the target (or to something that converts to it): the one whose result converts
         // best (13.3.3/1: operator double() over operator int() for a double target)
+        // The candidates are the conversion functions of the class and of its bases that are not hidden (13.3.1.5,
+        // 12.3.2/5: one hides a base's to the same type only; row G58: B::operator double beside D::operator int
+        // was no candidate for a double target), the class's own first
         Conversion best;
-        for (size_t i = 0; i < src->decl->members->order.size(); ++i) {
-            Symbol* f = src->decl->members->order[i];
-            if (f->kind != Symbol::Function || !f->isConversion || !f->type) continue;
+        std::vector<Symbol*> cands;
+        conversionFunctions(src->decl, std::vector<const Type*>(), cands, 0);
+        for (size_t i = 0; i < cands.size(); ++i) {
+            Symbol* f = cands[i];
+            if (srcConst && !f->type->constMethod) continue;
             Conversion inner = convertType(f->type->inner, f->type->inner->kind == Type::Reference, false, to, in, false);
             if (inner.rank == Conversion::None) continue;
-            if (!c.userFunction || inner.rank < best.rank || (inner.rank == best.rank && ((best.derivedToBase && !inner.derivedToBase) || (best.qualification && !inner.qualification && best.derivedToBase == inner.derivedToBase)))) { best = inner; c.rank = Conversion::UserDefined; c.userFunction = f; c.second = inner.rank; }
-        }
-        if (c.userFunction) return c;
-        for (size_t b = 0; b < src->decl->bases.size(); ++b) {
-            Conversion inner = convertType(m_types.classType(src->decl->bases[b].cls), lvalue, false, to, in, true);
-            if (inner.rank == Conversion::UserDefined) return inner;
+            // the implied object argument first: of a non-const object a non-const function binds it better, of two
+            // declared in one class (across a base and a derived class cl decides by the results: row G67's review)
+            if (c.userFunction && !srcConst && c.userFunction->type->constMethod != f->type->constMethod && c.userFunction->ownerClass == f->ownerClass) {
+                if (!f->type->constMethod) { best = inner; c.rank = Conversion::UserDefined; c.userFunction = f; c.second = inner.rank; c.tied = false; }
+                continue;
+            }
+            if (!c.userFunction || inner.rank < best.rank || (inner.rank == best.rank && ((best.derivedToBase && !inner.derivedToBase) || (best.qualification && !inner.qualification && best.derivedToBase == inner.derivedToBase)))) { best = inner; c.rank = Conversion::UserDefined; c.userFunction = f; c.second = inner.rank; c.tied = false; }
+            else if (inner.rank == best.rank && inner.derivedToBase == best.derivedToBase && inner.qualification == best.qualification) c.tied = true;   // neither is better (row G94's review)
         }
         return c;
     }
@@ -487,6 +510,35 @@ Conversion Sema::convertType(const Type* from, bool lvalue, bool nullConstant, c
     return c;
 }
 
+// the conversion functions of cls and of its bases that no conversion function to the same type in a class between
+// hides (12.3.2/5, 10.2), cls's own first, each once; one a using-declaration brings is cls's (row G58)
+void Sema::conversionFunctions(Symbol* cls, std::vector<const Type*> hidden, std::vector<Symbol*>& out, int depth)
+{
+    if (!cls || !cls->members || depth > 64) return;
+    std::vector<const Type*> own;
+    // the class's own declare the types first: one a using-declaration brings is hidden by the class's own to the
+    // same type, declared before or after it (7.3.3/12; row G58's review: "using B::operator int; operator int();")
+    std::vector<const Type*> declared;
+    for (size_t i = 0; i < cls->members->order.size(); ++i) {
+        Symbol* f = cls->members->order[i];
+        if (f->kind == Symbol::Function && f->isConversion && f->type && f->type->inner && f->ownerClass == cls) declared.push_back(f->type->inner);
+    }
+    for (size_t i = 0; i < cls->members->order.size(); ++i) {
+        Symbol* f = cls->members->order[i];
+        if (f->kind != Symbol::Function || !f->isConversion || !f->type || !f->type->inner) continue;
+        bool hiddenHere = false;
+        for (size_t k = 0; k < hidden.size() && !hiddenHere; ++k) hiddenHere = hidden[k] == f->type->inner;
+        for (size_t k = 0; k < declared.size() && !hiddenHere && f->ownerClass != cls; ++k) hiddenHere = declared[k] == f->type->inner;
+        own.push_back(f->type->inner);
+        if (hiddenHere) continue;
+        bool seen = false;
+        for (size_t k = 0; k < out.size() && !seen; ++k) seen = out[k] == f;
+        if (!seen) out.push_back(f);
+    }
+    hidden.insert(hidden.end(), own.begin(), own.end());
+    for (size_t b = 0; b < cls->bases.size(); ++b) conversionFunctions(cls->bases[b].cls, hidden, out, depth + 1);
+}
+
 namespace {
 
 // the name in "f", "(f)", "&f" when it names a function or a function template (0 otherwise)
@@ -520,9 +572,13 @@ Conversion Sema::convert(cxx::Expr* from, const Type* to, Scope* in)
             if (!fnTarget) return r;
             const std::set<std::string> savedFixed = m_fixedTemplateParams;
             m_fixedTemplateParams.clear();
+            // a non-template function first: it is preferred to a template's specialisation (13.4/4; row G60's review:
+            // "template<class T> int tu(T); int tu(int* const); int (*u)(int* const) = tu;" took tu<int*>)
+            for (size_t i = 0; i < all.size() && !r.function; ++i)
+                if (all[i]->kind == Symbol::Function && !all[i]->instantiatedFrom && m_types.plainFunction(all[i]->type) == target) r.function = all[i];   // (the target has no top-level cv on its parameters, row G60)
             for (size_t i = 0; i < all.size() && !r.function; ++i) {
                 Symbol* s = all[i];
-                if (s->kind == Symbol::Function) { if (s->type == target) r.function = s; continue; }
+                if (s->kind == Symbol::Function) { if (m_types.plainFunction(s->type) == target) r.function = s; continue; }
                 if (s->kind != Symbol::FunctionTemplate || !s->declAst) continue;
                 cxx::Declarator* d = s->declAst->kind == cxx::Decl::Function ? s->declAst->declarator : (s->declAst->declarators.empty() ? 0 : s->declAst->declarators[0].decl);
                 if (!d || !d->isFunction()) continue;
@@ -534,7 +590,7 @@ Conversion Sema::convert(cxx::Expr* from, const Type* to, Scope* in)
                 for (size_t k = 0; k < fp->params.size() && ok; ++k) ok = fp->params[k] && deduce(fp->params[k], target->params[k], tscope, bind, ints);
                 if (!ok || bind.size() + ints.size() < s->templateParams.size()) continue;
                 Symbol* inst = instantiateBoundFunctionTemplate(s, bind, ints);
-                if (inst && inst->type == target) r.function = inst;
+                if (inst && m_types.plainFunction(inst->type) == target) r.function = inst;
             }
             m_fixedTemplateParams = savedFixed;
             if (r.function) { r.rank = Conversion::Exact; r.target = to; }
@@ -622,7 +678,7 @@ int Sema::compareBaseConversions(const Conversion& a, const Conversion& b)
     return 0;
 }
 
-Symbol* Sema::resolveOverload(const std::vector<Symbol*>& cands, const std::vector<cxx::Expr*>& args, size_t firstArg, cxx::Expr* thisExpr, Scope* in, const cxx::Loc& loc, const std::string& what, bool report, const std::vector<cxx::TemplateArg>* explicitArgs)
+Symbol* Sema::resolveOverload(const std::vector<Symbol*>& cands, const std::vector<cxx::Expr*>& args, size_t firstArg, cxx::Expr* thisExpr, Scope* in, const cxx::Loc& loc, const std::string& what, bool report, const std::vector<cxx::TemplateArg>* explicitArgs, const Type* objectType)
 {
     size_t nargs = args.size() - firstArg;
     for (size_t a = firstArg; a < args.size(); ++a) if (!args[a]->semaType) expr(args[a], in);
@@ -654,7 +710,9 @@ Symbol* Sema::resolveOverload(const std::vector<Symbol*>& cands, const std::vect
         Viable v; v.fn = f; v.exactThis = true;
         bool ok = true;
         if (thisExpr && f->ownerClass && !f->isStatic && !f->isConstructor) {
-            const Type* ot = m_types.unref(thisExpr->semaType);
+            // the object's type: the object expression's, or the one the caller gives for a callee that is a name
+            // (a named object called with operator(), the implicit this), whose own type is the function's
+            const Type* ot = objectType ? objectType : m_types.unref(thisExpr->semaType);
             if (ot && ot->kind == Type::Pointer) ot = ot->inner;
             if (ot && ot->isConst && !ft->constMethod) continue;
             if (ot && !ot->isConst && ft->constMethod) v.exactThis = false;
@@ -1122,6 +1180,16 @@ Symbol* Sema::classOperator(const std::string& op, cxx::Expr* e, const std::vect
     return 0;
 }
 
+// a non-static data member named alone in a member function is this->m (9.3.1/3): in a const member function an
+// object of the const class, so the member is const too (9.3.2/1, 5.2.5/4), unless it is mutable or a reference
+// (row G52: f(1), f.m(1), pick(f), f[1] chose the non-const overloads)
+const Type* Sema::implicitMemberType(const Symbol* s)
+{
+    if (!s->type || !s->ownerClass || s->isStatic || s->isMutable || s->type->kind == Type::Reference) return s->type;
+    if (!m_currentFunction || m_currentFunction->isStatic || !m_currentFunction->type || !m_currentFunction->type->constMethod) return s->type;
+    return m_types.qualified(s->type, true, false);
+}
+
 const Type* Sema::exprName(cxx::Expr* e, Scope* in)
 {
     std::vector<Symbol*> all;
@@ -1159,7 +1227,7 @@ const Type* Sema::exprName(cxx::Expr* e, Scope* in)
         e->semaLvalue = true;
         s->isUsed = true;
         if (s->hasConstValue) { e->semaConst = true; e->semaValue = s->constValue; }
-        return s->type;
+        return implicitMemberType(s);
     case Symbol::Enumerator:
         e->semaConst = true; e->semaValue = s->constValue;
         return s->type;
@@ -1261,6 +1329,7 @@ const Type* Sema::exprCall(cxx::Expr* e, Scope* in)
     cxx::Expr* callee = e->kids[0];
     std::vector<Symbol*> cands;
     cxx::Expr* thisExpr = 0;
+    const Type* objectType = 0;
     std::string what;
     if (callee->kind == cxx::Expr::Name) {
         Symbol* s = resolveName(callee->name, in, false, &cands);
@@ -1312,11 +1381,23 @@ const Type* Sema::exprCall(cxx::Expr* e, Scope* in)
             if (vt->kind == Type::Pointer && vt->inner->kind == Type::Function) { for (size_t a = 1; a < e->kids.size(); ++a) if (!e->kids[a]->semaType) expr(e->kids[a], in); promoteVariadic(e->kids, 1, vt->inner); return vt->inner->inner; }
             // a reference to a function ("int (&cb)(int)"): called as the function it refers to (5.2.2/1)
             if (vt->kind == Type::Function && s->type->kind == Type::Reference) { for (size_t a = 1; a < e->kids.size(); ++a) if (!e->kids[a]->semaType) expr(e->kids[a], in); promoteVariadic(e->kids, 1, vt); return vt->inner; }
-            if (vt->kind == Type::Class && vt->decl) { cands.clear(); lookupMember(vt->decl, "operator()", cands); thisExpr = callee; what = vt->decl->name + "::operator()"; }
+            if (vt->kind == Type::Class && vt->decl) { cands.clear(); lookupMember(vt->decl, "operator()", cands); thisExpr = callee; objectType = m_types.unref(implicitMemberType(s)); what = vt->decl->name + "::operator()"; }
             else { for (size_t a = 1; a < e->kids.size(); ++a) if (!e->kids[a]->semaType) expr(e->kids[a], in); if (vt->kind != Type::Dependent && vt->kind != Type::Error) error(e->loc, "S118", "'" + what + "' is not a function"); return m_types.error(); }
         }
         // a member function called from within a member function: the implicit this
-        if (!thisExpr && !cands.empty() && cands[0]->ownerClass && m_currentClass && cands[0]->kind == Symbol::Function && !cands[0]->isStatic) thisExpr = callee;
+        // (any non-static member function or member template among the candidates: the first may be a template or
+        // static, "template<class T> int u(T) const; int u(int);")
+        bool memberCands = false;
+        for (size_t k = 0; k < cands.size() && !memberCands; ++k)
+            memberCands = cands[k]->ownerClass && (cands[k]->kind == Symbol::Function || cands[k]->kind == Symbol::FunctionTemplate) && !cands[k]->isStatic;
+        if (!thisExpr && memberCands && m_currentClass) {
+            thisExpr = callee;
+            // *this: const in a const member function (9.3.2/1)
+            objectType = m_types.classType(m_currentClass);
+            if (m_currentFunction && m_currentFunction->type && m_currentFunction->type->constMethod) objectType = m_types.qualified(objectType, true, false);
+        }
+        // the callee's type is the function's (IrGen reads a named object's type from its symbol); the object's cv
+        // goes to the overload resolution apart (row G52: const F cx; cx(2) chose the non-const operator())
         callee->semaType = cands.empty() ? m_types.error() : cands[0]->type;
     } else if (callee->kind == cxx::Expr::Member) {
         const Type* mt = exprMember(callee, in);
@@ -1350,7 +1431,7 @@ const Type* Sema::exprCall(cxx::Expr* e, Scope* in)
     }
     for (size_t a = 1; a < e->kids.size(); ++a) if (!e->kids[a]->semaType) expr(e->kids[a], in);
     const std::vector<cxx::TemplateArg>* explicitArgs = (callee->kind == cxx::Expr::Name || callee->kind == cxx::Expr::Member) && !callee->name.parts.empty() && callee->name.parts.back().hasTemplateArgs ? &callee->name.parts.back().templateArgs : 0;
-    Symbol* f = resolveOverload(cands, e->kids, 1, thisExpr, in, e->loc, what, true, explicitArgs);
+    Symbol* f = resolveOverload(cands, e->kids, 1, thisExpr, in, e->loc, what, true, explicitArgs, objectType);
     if (!f) return m_types.error();
     e->semaSym = f;
     if (f->ownerClass) {
@@ -1471,7 +1552,9 @@ const Type* Sema::exprCast(cxx::Expr* e, Scope* in, const Type* to, bool checked
         Conversion c = convert(e->kids[0], tu, in);
         if (checked && c.rank == Conversion::None && tu->isScalar() && !valueType(e->kids[0])->isScalar() && valueType(e->kids[0])->kind != Type::Class)
             error(e->loc, "S105", "cannot convert " + valueType(e->kids[0])->text() + " to " + tu->text());
-        if (c.userFunction && c.userFunction->isConversion) {
+        // a C-style cast to a reference whose static_cast would be ambiguous is a reinterpret_cast (5.4/5, cl: the
+        // object's own bytes; row G94's review: "(const long long&)b" with operator int() and operator long())
+        if (c.userFunction && c.userFunction->isConversion && !(c.tied && e->kind == cxx::Expr::Cast && to->kind == Type::Reference)) {
             e->semaSym = c.userFunction;
             const Type* ot = m_types.unqualified(valueType(e->kids[0]));
             accessCheck(c.userFunction, e->loc, in, ot->kind == Type::Class ? ot->decl : 0);
@@ -1768,6 +1851,66 @@ cxx::Expr* Sema::boolContext(cxx::Expr* e, Scope* in)
     accessCheck(c.userFunction, e->loc, in, t->decl);
     w->semaType = c.userFunction->type && c.userFunction->type->kind == Type::Function ? c.userFunction->type->inner : m_types.basic(Type::Bool);
     return w;
+}
+
+// a class object as a switch's condition: wrapped in a cast node that calls its conversion function to an integral or
+// enumeration type (6.4.2/2: the conversion functions of the class and of its bases not hidden, row G58's
+// candidates; a const object takes const ones only, and of two in one class a non-const object takes the non-const
+// one, as convertType does, row G67); row G87: the first scalar conversion function of the class's own members was
+// called, and "switch (d)" was refused
+cxx::Expr* Sema::integralContext(cxx::Expr* e, Scope* in)
+{
+    const Type* t = valueType(e);
+    if (!t || t->kind != Type::Class || !t->decl || !t->decl->members) return e;
+    const Type* src = e->semaType && e->semaType->kind == Type::Reference ? e->semaType->inner : e->semaType;
+    const bool srcConst = src && src->isConst;
+    std::vector<Symbol*> cands, viable;
+    conversionFunctions(t->decl, std::vector<const Type*>(), cands, 0);
+    for (size_t i = 0; i < cands.size(); ++i) {
+        Symbol* f = cands[i];
+        if (!f->type || f->type->kind != Type::Function || !f->type->inner) continue;
+        if (srcConst && !f->type->constMethod) continue;
+        const Type* rt = m_types.unqualified(m_types.unref(f->type->inner));
+        if (rt->isIntegral() || rt->kind == Type::Enum) viable.push_back(f);
+    }
+    // of a non-const object a non-const function beats a const one of the same class; of the rest the first (the
+    // class's own before its bases'). Any other pair is ambiguous for cl (C2450: operator int() const beside operator
+    // long() const, or a base's beside a derived class's), not diagnosed here (row G88): a member function keeps no
+    // volatile (row G42), so "operator int() const" and "operator long() const volatile" would look ambiguous
+    Symbol* chosen = 0;
+    for (size_t i = 0; i < viable.size() && !chosen; ++i) {
+        bool beaten = false;
+        for (size_t k = 0; k < viable.size() && !beaten; ++k)
+            beaten = k != i && !srcConst && viable[i]->type->constMethod && !viable[k]->type->constMethod && viable[i]->ownerClass == viable[k]->ownerClass;
+        if (!beaten) chosen = viable[i];
+    }
+    if (!chosen) { error(e->loc, "S109", "no conversion from " + t->text() + " to an integral type (cl C2450)"); return e; }
+    cxx::Expr* w = nodeArena().expr(cxx::Expr::Cast, e->loc);
+    w->kids.push_back(e);
+    w->semaSym = chosen;
+    noteUse(chosen);
+    accessCheck(chosen, e->loc, in, t->decl);
+    w->semaType = chosen->type->inner;
+    return w;
+}
+
+// the condition of if, while or for that declares a variable of class type: the variable converted to bool as
+// "if (x)" converts it (6.4/2, 13.3.1.5: a base's conversion function too), kept in s->expr for the code generator
+// (row G82: it took the first scalar conversion function among the class's own members); a switch's to an integral
+// type (integralContext, row G87)
+void Sema::conditionDeclConversion(cxx::Stmt* s, Scope* in)
+{
+    s->expr = 0;
+    if (!s->decl || s->decl->declarators.empty() || !s->decl->declarators[0].decl) return;
+    Symbol* v = s->decl->declarators[0].decl->semaSym;
+    if (!v || v->kind != Symbol::Variable || !v->type) return;
+    const Type* u = m_types.unqualified(m_types.unref(v->type));
+    if (u->kind != Type::Class || !u->decl) return;
+    cxx::Expr* n = nodeArena().expr(cxx::Expr::Name, s->decl->loc);
+    cxx::NameComponent nc; nc.ident = v->name; n->name.parts.push_back(nc);
+    n->semaSym = v; n->semaType = v->type; n->semaLvalue = true;
+    cxx::Expr* w = s->kind == cxx::Stmt::Switch ? integralContext(n, in) : boolContext(n, in);
+    if (w != n) s->expr = w;
 }
 
 // the arguments that match "..." of the function type ft get the default argument promotions (5.2.2/7): float
@@ -2322,13 +2465,13 @@ void Sema::stmt(cxx::Stmt* s, Scope* in, Symbol* fn)
     case cxx::Stmt::DeclStmt: localDecl(s->decl, in); break;
     case cxx::Stmt::If: case cxx::Stmt::While: case cxx::Stmt::Switch: case cxx::Stmt::DoWhile: {
         Scope* b = m_prog.newScope(Scope::Block, in, fn);
-        if (s->decl) localDecl(s->decl, b);
+        if (s->decl) { localDecl(s->decl, b); conditionDeclConversion(s, b); }
         else if (s->expr) {
             expr(s->expr, b);
             if (s->kind != cxx::Stmt::Switch && s->expr->kind == cxx::Expr::Assign && s->expr->text == "=") warning(s->expr->loc, "S159", "assignment used as a condition (cl C4706)");
-            if (s->kind != cxx::Stmt::Switch) s->expr = boolContext(s->expr, b);
+            s->expr = s->kind == cxx::Stmt::Switch ? integralContext(s->expr, b) : boolContext(s->expr, b);
             const Type* ct = valueType(s->expr);
-            if (!ct->isScalar() && ct->kind != Type::Error && ct->kind != Type::Dependent) error(s->loc, "S109", "condition of type " + ct->text() + " is not convertible to bool");
+            if (!ct->isScalar() && ct->kind != Type::Error && ct->kind != Type::Dependent && !(s->kind == cxx::Stmt::Switch && ct->kind == Type::Class)) error(s->loc, "S109", "condition of type " + ct->text() + " is not convertible to bool");
         }
         if (s->kind == cxx::Stmt::While || s->kind == cxx::Stmt::DoWhile) ++m_loopDepth;
         if (s->kind == cxx::Stmt::Switch) ++m_switchDepth;
@@ -2340,7 +2483,7 @@ void Sema::stmt(cxx::Stmt* s, Scope* in, Symbol* fn)
     case cxx::Stmt::For: {
         Scope* b = m_prog.newScope(Scope::Block, in, fn);
         if (s->init) stmt(s->init, b, fn);
-        if (s->decl) localDecl(s->decl, b);
+        if (s->decl) { localDecl(s->decl, b); conditionDeclConversion(s, b); }
         else if (s->expr) {
             expr(s->expr, b);
             if (s->expr->kind == cxx::Expr::Assign && s->expr->text == "=") warning(s->expr->loc, "S159", "assignment used as a condition (cl C4706)");
@@ -2527,6 +2670,12 @@ void Sema::analyzeFunctionBody(Symbol* fn, cxx::Decl* def, Scope* enclosing)
         } else if (mi.args.size() == 1) {
             Conversion c = convert(mi.args[0], tt, fs);
             if (c.rank == Conversion::None && valueType(mi.args[0])->kind != Type::Error) error(mi.loc, "S105", "cannot initialise '" + mi.name.text() + "' of type " + tt->text() + " from " + valueType(mi.args[0])->text());
+            // a reference member bound through a conversion function that returns a reference: the call, as a
+            // declaration's (row G94: "Holder(R& r) : i(r)" bound the member to r itself)
+            else if (tt->kind == Type::Reference && c.userFunction && c.userFunction->isConversion && c.userFunction->type &&
+                     c.userFunction->type->kind == Type::Function && c.userFunction->type->inner && c.userFunction->type->inner->kind == Type::Reference &&
+                     m_types.unqualified(c.userFunction->type->inner->inner) == m_types.unqualified(tt->inner))
+                mi.args[0] = converted(mi.args[0], c, fs);
         }
     }
     stmt(def->body, fs, fn);

@@ -26,6 +26,9 @@ std::string numText(int64 v) { return int64ToString(v); }
 
 bool isReference(const sema::Type* t) { return t && t->kind == sema::Type::Reference; }
 
+// two variables of static storage by the place of their definitions (Symbol::defOrder, row G96)
+bool definedBefore(const Symbol* a, const Symbol* b) { return a->defOrder < b->defOrder; }
+
 // wchar_t is unsigned, as with cl (an unsigned short; sema folds it so), though Type::isUnsigned() leaves it out
 bool unsignedInt(const sema::Type* t) { return t->isUnsigned() || t->kind == sema::Type::WChar; }
 
@@ -1340,6 +1343,9 @@ int IrGen::load(const LValue& lv, const sema::Type* t, int line)
 {
     const sema::Type* u = m_semaTypes.unref(t);
     if (byAddress(u)) return addressOf(lv, line);
+    // an lvalue of function type: its value is the function's address (4.3; row G86: a call's reference result,
+    // "*fp" and a reference member were read from the function's code)
+    if (u && u->kind == sema::Type::Function) return addressOf(lv, line);
     if (lv.bitWidth > 0 && lv.kind == LValue::Mem) return loadBits(lv, u, line);
     if (lv.kind == LValue::Local) { IrInst in = make(IrInst::LoadLocal, u, line); in.args.push_back(IrOperand::local(lv.local, oldType(u))); return emit(in); }
     if (lv.kind == LValue::Global) { IrInst in = make(IrInst::LoadGlobal, u, line); in.args.push_back(IrOperand::global(lv.global, oldType(u))); return emit(in); }
@@ -1740,8 +1746,19 @@ IrGen::LValue IrGen::lvalue(cxx::Expr* e)
     }
     case cxx::Expr::Member: {
         Symbol* s = e->semaSym;
+        if (s && s->kind == Symbol::Function && s->isStatic && s->ownerClass) {
+            // "gs.st", "&sideP()->st": a static member function named through an object is the function (row G54:
+            // its value was 0)
+            staticMemberObject(e);
+            need(s);
+            IrInst fa = make(IrInst::AddrGlobal, 0, line);
+            fa.type = m_types.function(oldType(s->type ? s->type->inner : 0));
+            fa.args.push_back(IrOperand::global(irName(s), fa.type));
+            lv.kind = LValue::Mem; lv.addr = emit(fa); lv.type = s->type;
+            return lv;
+        }
         if (!s || s->kind != Symbol::Variable) break;
-        if (s->isStatic) { lv.kind = LValue::Global; lv.global = s->qualifiedName(); return lv; }
+        if (s->isStatic) { staticMemberObject(e); lv.kind = LValue::Global; lv.global = s->qualifiedName(); return lv; }
         cxx::Expr* obj = e->kids[0];
         const sema::Type* objT = m_semaTypes.unref(exprType(obj));
         int base;
@@ -1798,6 +1815,36 @@ IrGen::LValue IrGen::lvalue(cxx::Expr* e)
     case cxx::Expr::Typeid: lv.kind = LValue::Mem; lv.addr = typeidAddress(e, line); return lv;
     case cxx::Expr::Cast: case cxx::Expr::NamedCast:
         if (e->kind == cxx::Expr::NamedCast && e->text == "dynamic_cast" && isReference(exprType(e))) { int r = -1; if (dynamicCast(e, line, r)) { lv.kind = LValue::Mem; lv.addr = r; return lv; } }
+        if (!e->kids.empty() && e->semaLvalue && e->semaSym && e->semaSym->kind == Symbol::Function && e->semaSym->isConversion &&
+            e->semaSym->type && e->semaSym->type->kind == sema::Type::Function && isReference(e->semaSym->type->inner) &&
+            convRefCast(e, lv.type)) {
+            // through a conversion function that returns a reference ("static_cast<S&>(a)", "(S&)a", a const int&
+            // bound to "operator int&()"): the reference it returns (row G73: the operand's own address was taken)
+            Symbol* fn = e->semaSym;
+            std::vector<cxx::Expr*> none;
+            const int obj = adjustThis(fn, addressOf(lvalue(e->kids[0]), line), exprType(e->kids[0]), line);
+            const sema::Type* rt = m_semaTypes.unref(fn->type->inner);
+            lv.kind = LValue::Mem;
+            lv.addr = convert(callFunction(fn, obj, -1, none, 0, true, line), m_semaTypes.pointer(rt), m_semaTypes.pointer(lv.type), line);
+            return lv;
+        }
+        if (convTempCast(e)) {
+            // a cast to a const reference through a conversion function whose result is not what the cast refers to
+            // (by value, or a reference to another type): the result, converted to the cast's type, in a temporary
+            // the cast refers to (5.2.9/2, 8.5.3/5; row G94: the operand's own address was taken, or the int the
+            // function returns read as a double)
+            const sema::Type* ru = m_semaTypes.unqualified(m_semaTypes.unref(e->semaSym->type->inner));
+            const sema::Type* cu = m_semaTypes.unqualified(lv.type);
+            // the call (a class result in its temporary; a scalar read through a reference and converted to cu)
+            const int r = conversionCall(e, line);
+            lv.kind = LValue::Mem;
+            if (isClassType(cu)) { lv.addr = convert(r, m_semaTypes.pointer(ru), m_semaTypes.pointer(cu), line); return lv; }
+            const int slot = newLocal("tmp.cast", cu, false);
+            LValue tl; tl.kind = LValue::Local; tl.local = slot; tl.type = cu;
+            store(tl, r, cu, line);
+            lv.addr = addressOf(tl, line);
+            return lv;
+        }
         if (!e->kids.empty() && e->semaLvalue) { LValue inner = lvalue(e->kids[0]); if (inner.kind != LValue::None) { lv.kind = LValue::Mem; lv.addr = convert(addressOf(inner, line), m_semaTypes.pointer(inner.type), m_semaTypes.pointer(lv.type), line); } return lv; }
         break;
     case cxx::Expr::Call: case cxx::Expr::FunctionalCast: case cxx::Expr::Binary: case cxx::Expr::PostIncDec:
@@ -1868,7 +1915,7 @@ int IrGen::conditional(cxx::Expr* e, bool byAddr)
                 int copy = newLocal("tmp.cond", ct, true);
                 LValue cl; cl.kind = LValue::Local; cl.local = copy; cl.type = ct;
                 int dst = addressOf(cl, line);
-                copyConstruct(ct, dst, v, line);
+                copyConstruct(ct, dst, v, line, exprType(arm));
                 if (needsDtor(ct)) registerCleanup(copy, ct, false, 1, line);
                 v = dst;
             }
@@ -2074,6 +2121,86 @@ bool IrGen::readsOnly(cxx::Expr* a, const sema::Type* pt) const
     }
     if (isClassType(pt)) return at == m_semaTypes.unqualified(m_semaTypes.unref(pt)) && !needsCopyCtor(at);
     return true;
+}
+
+// "sideP()->si", "sideR().st(2)", "make().E": the object expression of a static member's or an enumerator's access is
+// evaluated and its value dropped (9.4/2; 5.2.5/1 and its footnote; row G54); one that only reads is left out
+void IrGen::staticMemberObject(cxx::Expr* member)
+{
+    if (!member || member->kind != cxx::Expr::Member || member->kids.empty() || pureExpr(member->kids[0], 0)) return;
+    cxx::Expr* obj = member->kids[0];
+    if (member->arrowMember) { value(obj); return; }
+    LValue ol = lvalue(obj);
+    if (ol.kind == LValue::None) value(obj);
+}
+
+// a cast to a reference whose conversion function returns a reference: bound to what the function returns when that
+// is of the cast's class or of a class derived from it, and the cast is not one from a base to a derived class
+// (5.2.9/5 first: cl's downcast never calls the base's conversion function; row G73's review)
+bool IrGen::convRefCast(cxx::Expr* cast, const sema::Type* castType) const
+{
+    Symbol* fn = cast->semaSym;
+    const sema::Type* ct = m_semaTypes.unqualified(m_semaTypes.unref(castType));
+    const sema::Type* rt = m_semaTypes.unqualified(m_semaTypes.unref(fn->type->inner));
+    const sema::Type* ot = cast->kids.empty() ? 0 : m_semaTypes.unqualified(m_semaTypes.unref(exprType(cast->kids[0])));
+    if (ot && ot->kind == sema::Type::Class && ct->kind == sema::Type::Class && ot->decl && ct->decl && ot != ct && isBaseOf(ct->decl, ot->decl)) return false;
+    if (rt == ct) return true;
+    return rt->kind == sema::Type::Class && ct->kind == sema::Type::Class && rt->decl && ct->decl && isBaseOf(rt->decl, ct->decl);
+}
+
+// a cast to a const reference (an lvalue) through a conversion function whose result the cast cannot refer to: one by
+// value of the cast's class or of a class derived from it, or a scalar by value or through a reference to another
+// scalar type (row G94); what convRefCast binds directly is not one
+bool IrGen::convTempCast(cxx::Expr* cast) const
+{
+    if ((cast->kind != cxx::Expr::Cast && cast->kind != cxx::Expr::NamedCast) || cast->kids.empty() || !cast->semaLvalue) return false;
+    Symbol* fn = cast->semaSym;
+    if (!fn || fn->kind != Symbol::Function || !fn->isConversion || !fn->type || fn->type->kind != sema::Type::Function || !fn->type->inner) return false;
+    const sema::Type* ct = m_semaTypes.unref(exprType(cast));
+    if (!ct->isConst || ct->isVolatile) return false;
+    const sema::Type* cu = m_semaTypes.unqualified(ct);
+    const sema::Type* ru = m_semaTypes.unqualified(m_semaTypes.unref(fn->type->inner));
+    if (isReference(fn->type->inner) && convRefCast(cast, ct)) return false;
+    // a cast from a base to a derived class is the downcast (5.2.9/5 first), not a call of the base's "operator D()"
+    // (row G94's review)
+    const sema::Type* ot = m_semaTypes.unqualified(m_semaTypes.unref(exprType(cast->kids[0])));
+    if (ot->kind == sema::Type::Class && cu->kind == sema::Type::Class && ot->decl && cu->decl && ot != cu && isBaseOf(cu->decl, ot->decl)) return false;
+    if (isClassType(cu)) return !isReference(fn->type->inner) && ru->kind == sema::Type::Class && ru->decl && cu->decl && (ru == cu || isBaseOf(ru->decl, cu->decl));
+    return !isClassType(ru) && ru->kind != sema::Type::Array && ru->kind != sema::Type::Function;
+}
+
+// the member accesses of a folded constant whose object expressions are evaluated (not under sizeof)
+void IrGen::constantEffects(cxx::Expr* e, int depth)
+{
+    if (!e || depth > 200 || e->kind == cxx::Expr::SizeofExpr || e->kind == cxx::Expr::SizeofType || e->kind == cxx::Expr::Typeid) return;
+    if (e->kind == cxx::Expr::Member) { staticMemberObject(e); return; }
+    // the operand that "0 && x", "1 || x" and "1 ? a : x" skip is not evaluated (5.14, 5.15, 5.16)
+    if (e->kind == cxx::Expr::Binary && !e->semaSym && (e->text == "&&" || e->text == "||") && e->kids.size() == 2 && e->kids[0]->semaConst) {
+        constantEffects(e->kids[0], depth + 1);
+        if ((e->kids[0]->semaValue != 0) == (e->text == "&&")) constantEffects(e->kids[1], depth + 1);
+        return;
+    }
+    if (e->kind == cxx::Expr::Cond && !e->semaSym && e->kids.size() == 3 && e->kids[0]->semaConst) {
+        constantEffects(e->kids[0], depth + 1);
+        constantEffects(e->kids[0]->semaValue != 0 ? e->kids[1] : e->kids[2], depth + 1);
+        return;
+    }
+    for (size_t k = 0; k < e->kids.size(); ++k) constantEffects(e->kids[k], depth + 1);
+}
+
+// whether a folded constant reaches a static member or an enumerator through an object expression that does more
+// than read (the accesses constantEffects evaluates): such an initialiser is no constant one, its object is evaluated
+// at run time (row G70: "int g1 = sideP()->kc;" was static data and never called sideP)
+bool IrGen::constantHasEffects(cxx::Expr* e, int depth) const
+{
+    if (!e || depth > 200 || e->kind == cxx::Expr::SizeofExpr || e->kind == cxx::Expr::SizeofType || e->kind == cxx::Expr::Typeid) return false;
+    if (e->kind == cxx::Expr::Member) return !e->kids.empty() && !pureExpr(e->kids[0], 0);
+    if (e->kind == cxx::Expr::Binary && !e->semaSym && (e->text == "&&" || e->text == "||") && e->kids.size() == 2 && e->kids[0]->semaConst)
+        return constantHasEffects(e->kids[0], depth + 1) || ((e->kids[0]->semaValue != 0) == (e->text == "&&") && constantHasEffects(e->kids[1], depth + 1));
+    if (e->kind == cxx::Expr::Cond && !e->semaSym && e->kids.size() == 3 && e->kids[0]->semaConst)
+        return constantHasEffects(e->kids[0], depth + 1) || constantHasEffects(e->kids[0]->semaValue != 0 ? e->kids[1] : e->kids[2], depth + 1);
+    for (size_t k = 0; k < e->kids.size(); ++k) if (constantHasEffects(e->kids[k], depth + 1)) return true;
+    return false;
 }
 
 bool IrGen::pureExpr(cxx::Expr* e, int depth) const
@@ -2339,7 +2466,63 @@ int IrGen::subobject(int objAddr, const sema::Type* objType, const std::string& 
     return emit(fa);
 }
 
-void IrGen::copyConstruct(const sema::Type* t, int dst, int src, int line)
+// the copy constructor that copies an object of type srcType: one whose reference parameter binds the object (its
+// referred type has at least the object's cv, 8.5.3: a non-const reference does not bind a const object), of those
+// the least qualified (13.3.3.2/3: of a non-const object V(V&) before V(const V&)), const before volatile when two
+// add as much; without srcType, or with none that binds, the first (row G68: a const object was copied by V(V&))
+Symbol* IrGen::findCopyCtor(Symbol* cls, const sema::Type* srcType) const
+{
+    Symbol* first = findSpecial(cls, 'c');
+    if (!first || !srcType || !cls->members) return first;
+    const sema::Type* st = m_semaTypes.unref(srcType);
+    const std::vector<Symbol*>* v = cls->members->find(cls->ctorName());
+    if (!v) return first;
+    Symbol* best = 0;
+    int bestRank = 0;
+    for (size_t i = 0; i < v->size(); ++i) {
+        Symbol* f = (*v)[i];
+        if (f->kind != Symbol::Function || !f->isConstructor || f->params.empty() || f->requiredParams > 1) continue;
+        const sema::Type* p0 = f->params[0]->type;
+        if (!isReference(p0) || m_semaTypes.unqualified(p0->inner) != cls->type) continue;
+        const bool pc = p0->inner->isConst, pv = p0->inner->isVolatile;
+        if ((st->isConst && !pc) || (st->isVolatile && !pv)) continue;
+        // the qualifiers the binding adds: none, const, volatile, both
+        const int rank = (pc && !st->isConst ? 1 : 0) + (pv && !st->isVolatile ? 2 : 0);
+        if (!best || rank < bestRank) { best = f; bestRank = rank; }
+    }
+    return best ? best : first;
+}
+
+// whether the copy constructor of cls copies a const object (12.8/5): a user-declared one taking a const reference,
+// or the implicit one when every base's and class member's (an array's element's) copy constructor does
+bool IrGen::constCopyable(Symbol* cls, int depth) const
+{
+    if (!cls || depth > 64) return true;
+    Symbol* first = findSpecial(cls, 'c');
+    if (!first) return true;
+    if (!first->isImplicit) {
+        const std::vector<Symbol*>* v = cls->members ? cls->members->find(cls->ctorName()) : 0;
+        if (v) for (size_t i = 0; i < v->size(); ++i) {
+            Symbol* f = (*v)[i];
+            if (f->kind != Symbol::Function || !f->isConstructor || f->params.empty() || f->requiredParams > 1) continue;
+            const sema::Type* p = f->params[0]->type;
+            if (isReference(p) && m_semaTypes.unqualified(p->inner) == cls->type && p->inner->isConst) return true;
+        }
+        return false;
+    }
+    for (size_t b = 0; b < cls->bases.size(); ++b) if (cls->bases[b].cls && !constCopyable(cls->bases[b].cls, depth + 1)) return false;
+    for (size_t v = 0; v < cls->vbases.size(); ++v) if (!constCopyable(cls->vbases[v], depth + 1)) return false;
+    for (size_t f = 0; f < cls->fields.size(); ++f) {
+        const sema::Type* ft = cls->fields[f]->type;
+        if (!ft || isReference(ft)) continue;
+        ft = m_semaTypes.unqualified(ft);
+        while (ft->kind == sema::Type::Array) ft = m_semaTypes.unqualified(ft->inner);
+        if (ft->kind == sema::Type::Class && ft->decl && !constCopyable(ft->decl, depth + 1)) return false;
+    }
+    return true;
+}
+
+void IrGen::copyConstruct(const sema::Type* t, int dst, int src, int line, const sema::Type* srcType)
 {
     const sema::Type* u = m_semaTypes.unqualified(m_semaTypes.unref(t));
     if (u->kind == sema::Type::Array && needsCopyCtor(u)) {
@@ -2349,11 +2532,12 @@ void IrGen::copyConstruct(const sema::Type* t, int dst, int src, int line)
             int d, s;
             IrInst ad = make(IrInst::AddrIndex, m_semaTypes.pointer(eu), line); ad.extra = sizeOf(eu); ad.args.push_back(IrOperand::temp(dst, oldType(m_semaTypes.pointer(eu)))); ad.args.push_back(IrOperand::imm(i, oldType(lng))); d = emit(ad);
             IrInst as = make(IrInst::AddrIndex, m_semaTypes.pointer(eu), line); as.extra = sizeOf(eu); as.args.push_back(IrOperand::temp(src, oldType(m_semaTypes.pointer(eu)))); as.args.push_back(IrOperand::imm(i, oldType(lng))); s = emit(as);
-            copyConstruct(eu, d, s, line);
+            const sema::Type* sa = srcType ? m_semaTypes.unref(srcType) : 0;
+            copyConstruct(eu, d, s, line, sa && sa->kind == sema::Type::Array ? sa->inner : 0);
         }
         return;
     }
-    Symbol* ctor = u->kind == sema::Type::Class && needsCopyCtor(u) ? findSpecial(u->decl, 'c') : 0;
+    Symbol* ctor = u->kind == sema::Type::Class && needsCopyCtor(u) ? findCopyCtor(u->decl, srcType) : 0;
     if (ctor) callSpecial(ctor, dst, src, line);
     else copyBytes(dst, src, copySize(u), line);
 }
@@ -2490,7 +2674,7 @@ int IrGen::materialize(cxx::Expr* e, const sema::Type* t, int dst, int line)
         int src;
         if (x->semaLvalue) { LValue xl = lvalue(e); src = xl.kind == LValue::None ? value(e) : addressOf(xl, line); }
         else src = value(e);
-        copyConstruct(u, dst, convert(src, m_semaTypes.pointer(xt), m_semaTypes.pointer(u), line), line);
+        copyConstruct(u, dst, convert(src, m_semaTypes.pointer(xt), m_semaTypes.pointer(u), line), line, x->semaLvalue ? exprType(x) : m_semaTypes.qualified(xt, true, false));
         return dst;
     }
     if (!sameClass && u->kind == sema::Type::Class && u->decl) {
@@ -2520,7 +2704,8 @@ int IrGen::materialize(cxx::Expr* e, const sema::Type* t, int dst, int line)
         return dst;
     }
     int src = value(e);
-    copyConstruct(u, dst, src, line);
+    // the copy constructor by the cv of the object copied (row G68); a temporary binds a const reference only
+    copyConstruct(u, dst, src, line, x->semaLvalue ? exprType(x) : m_semaTypes.qualified(xt, true, false));
     return dst;
 }
 
@@ -3261,7 +3446,9 @@ int IrGen::conversionCall(cxx::Expr* e, int line)
         r = load(m, u, line);
     }
     const sema::Type* to = exprType(e);
-    if (isReference(to) || isClassType(to) || byAddress(m_semaTypes.unref(rt))) return r;
+    // a cast to a reference to another scalar type ("static_cast<const double&>(z)" through "operator int&()"):
+    // the value converted to it (row G94: the int was taken for a double)
+    if (isClassType(to) || byAddress(m_semaTypes.unref(rt)) || (isReference(to) && (isClassType(m_semaTypes.unref(to)) || !m_semaTypes.unref(to)->isScalar()))) return r;
     return convert(r, rt, to, line);
 }
 
@@ -3276,9 +3463,12 @@ int IrGen::call(cxx::Expr* e, int sretAddr)
         if (!callee->kids.empty()) value(callee->kids[0]);
         return constant(0, m_semaTypes.basic(sema::Type::Int), line);
     }
-    if (!fn && callee->kind == cxx::Expr::Binary && (callee->text == ".*" || callee->text == "->*") && !callee->semaSym && callee->kids.size() == 2
-        && m_semaTypes.unqualified(m_semaTypes.unref(exprType(callee->kids[1])))->kind == sema::Type::MemberPointer)
-        return memberPointerCall(e, callee, sretAddr);
+    if (!fn && callee->kind == cxx::Expr::Binary && (callee->text == ".*" || callee->text == "->*") && !callee->semaSym && callee->kids.size() == 2) {
+        // a pointer to a member function; one to a data member of function pointer type is called as a function
+        // pointer, the member's value (row G79: it was called as a member function, with no address)
+        const sema::Type* mpT = m_semaTypes.unqualified(m_semaTypes.unref(exprType(callee->kids[1])));
+        if (mpT->kind == sema::Type::MemberPointer && mpT->inner && mpT->inner->kind == sema::Type::Function) return memberPointerCall(e, callee, sretAddr);
+    }
     if (!fn || fn->kind != Symbol::Function) {
         // function pointer or undeclared function
         IrInst in = make(IrInst::Call, rt, line);
@@ -3295,6 +3485,10 @@ int IrGen::call(cxx::Expr* e, int sretAddr)
             ct = m_semaTypes.unref(exprType(callee));
         }
         if (ct->kind == sema::Type::Function && callee->semaSym && callee->semaSym->kind == Symbol::Function) ct = m_semaTypes.pointer(ct);   // "(*f)(x)", f a function
+        // "(c ? f : g)(x)" (row G72), "getRef(1)(3)", "((FN&)f)(4)", "(c, f)(5)", "s.ref(6)": any other lvalue of
+        // function type is called through its value, the function's address (4.3, row G86: they were called by the
+        // unresolved name "?")
+        if (ct->kind == sema::Type::Function && callee->kind != cxx::Expr::Name && (callee->kind != cxx::Expr::Member || (callee->semaSym && callee->semaSym->kind == Symbol::Variable))) ct = m_semaTypes.pointer(ct);
         // a reference to a function ("int (&f)(int)"): the address the reference holds is called
         const bool viaReference = ct->kind == sema::Type::Function && callee->kind == cxx::Expr::Name && callee->semaSym && callee->semaSym->kind == Symbol::Variable && isReference(callee->semaSym->type);
         const sema::Type* pft = viaReference ? ct : ct->kind == sema::Type::Pointer && ct->inner->kind == sema::Type::Function ? ct->inner : 0;
@@ -3354,6 +3548,9 @@ int IrGen::call(cxx::Expr* e, int sretAddr)
     // 8 7 9); this is worked out after them
     const int vbFlag = m_ctorFlag;
     m_ctorFlag = 1;
+    // "sideP()->st(2)": the object of a static member function's call is evaluated as well, before the arguments
+    // (9.4/2, row G54; cl: side, then n 2 for sideP()->st(n(2)))
+    if (callee->kind == cxx::Expr::Member && fn->isStatic) staticMemberObject(callee);
     std::vector<IrOperand> argOps;
     callArguments(fn, fn->type, e->kids, 1, 1, line, argOps);
     // "t(c, r)" with t an object: operator() on t, also inside a member function of t's own class, where
@@ -3384,15 +3581,26 @@ int IrGen::call(cxx::Expr* e, int sretAddr)
         }
         if (objT->kind == sema::Type::Class && objT->decl && objT->decl != fn->ownerClass) thisPtr = convert(thisPtr, m_semaTypes.pointer(objT), m_semaTypes.pointer(m_semaTypes.classType(fn->ownerClass)), line);
         virtualCall = callee->name.parts.size() == 1;
-    } else if (callee->kind != cxx::Expr::Member && !objectCall && fn->ownerClass && !fn->isStatic && m_out->hasThis) {
+    } else if (callee->kind == cxx::Expr::Name && !objectCall && fn->ownerClass && !fn->isStatic && m_out->hasThis) {
         thisPtr = thisTemp(line);
         if (m_fn->ownerClass != fn->ownerClass) thisPtr = convert(thisPtr, m_semaTypes.pointer(m_semaTypes.classType(m_fn->ownerClass)), m_semaTypes.pointer(m_semaTypes.classType(fn->ownerClass)), line);
         virtualCall = callee->kind == cxx::Expr::Name && callee->name.parts.size() == 1;
     } else if (callee->kind != cxx::Expr::Name && callee->kind != cxx::Expr::Member && fn->ownerClass && !fn->isStatic) {
-        // operator() on an object
-        thisPtr = addressOf(lvalue(callee), line);
+        // operator() on an object ("(*b)(1)", "a[i](1)", "make()(1)"): a member call as any other, this at the
+        // operator's class and through the vftable when the operator is virtual (row G51)
+        // (a class value no lvalue() gives, "((S)s)(1)", "static_cast<S>(s)(2)": the address of the value made)
+        LValue ol = lvalue(callee);
+        thisPtr = adjustThis(fn, ol.kind == LValue::None ? value(callee) : addressOf(ol, line), exprType(callee), line);
+        virtualCall = true;
     }
-    if (callOperator && callee->kind == cxx::Expr::Name && thisPtr < 0) { LValue ol = lvalue(callee); thisPtr = ol.kind == LValue::None ? value(callee) : addressOf(ol, line); }
+    if (callOperator && callee->kind == cxx::Expr::Name && thisPtr < 0) {
+        // "r(1)", "d(1)": the same on a named object or reference (the name's own type is the variable's: sema
+        // gives the callee the operator's function type)
+        LValue ol = lvalue(callee);
+        const sema::Type* objT = callee->semaSym && callee->semaSym->kind == Symbol::Variable ? callee->semaSym->type : exprType(callee);
+        thisPtr = adjustThis(fn, ol.kind == LValue::None ? value(callee) : addressOf(ol, line), objT, line);
+        virtualCall = true;
+    }
     callArguments(fn, fn->type, e->kids, 1, 2, line, argOps);   // the arguments that only read, last
     needCallee(fn, virtualCall, thisPtr);
     return emitCall(fn, thisPtr, sretAddr, argOps, virtualCall, vbFlag, line);
@@ -3440,12 +3648,17 @@ int IrGen::value(cxx::Expr* e)
     const sema::Type* t = m_semaTypes.unref(exprType(e));
     // a cast of a floating constant goes through convert(), which keeps its untruncated value for a floating
     // type it is converted to next
-    if (e->semaConst && !floatingCast(e) && e->kind != cxx::Expr::Call && e->kind != cxx::Expr::Assign && (t->isIntegral() || t->kind == sema::Type::NullPtr || t->isPointer()) && e->kind != cxx::Expr::StringLit)
+    if (e->semaConst && !floatingCast(e) && e->kind != cxx::Expr::Call && e->kind != cxx::Expr::Assign && (t->isIntegral() || t->kind == sema::Type::NullPtr || t->isPointer()) && e->kind != cxx::Expr::StringLit) {
+        constantEffects(e, 0);   // "sideP()->kc", "make().E": a constant whose object expression is evaluated
         return constant(e->semaValue, t->kind == sema::Type::NullPtr ? m_semaTypes.pointer(m_semaTypes.basic(sema::Type::Void)) : t, line);
+    }
     if (foldableFloating(e)) {
         // a floating constant expression, folded as cl folds it: "2.0 * 1.5e9", "(float)1e10", a const double
         double v = 0;
-        if (foldArith(e, v, 0)) { IrInst in = make(IrInst::FConst, t, line); in.args.push_back(IrOperand::fimm(v, oldType(t))); return emit(in); }
+        if (foldArith(e, v, 0)) {
+            constantEffects(e, 0);   // "sideP()->kc / 2.0": the object expression is evaluated, as for an integer (row G95)
+            IrInst in = make(IrInst::FConst, t, line); in.args.push_back(IrOperand::fimm(v, oldType(t))); return emit(in);
+        }
     }
 
     switch (e->kind) {
@@ -3474,8 +3687,9 @@ int IrGen::value(cxx::Expr* e)
     }
     case cxx::Expr::Member: {
         Symbol* s = e->semaSym;
-        if (s && s->kind == Symbol::Enumerator) return constant(s->constValue, t, line);
+        if (s && s->kind == Symbol::Enumerator) { staticMemberObject(e); return constant(s->constValue, t, line); }
         LValue lv = lvalue(e);
+        if (s && s->kind == Symbol::Function && s->isStatic && lv.kind == LValue::Mem) return lv.addr;   // its address
         if (lv.kind == LValue::None) { if (!e->kids.empty()) value(e->kids[0]); m_notes.push_back("L" + numText(line) + ": unresolved member " + e->name.text() + " read as 0"); return constant(0, t, line); }
         return load(lv, exprType(e), line);
     }
@@ -3612,6 +3826,9 @@ int IrGen::value(cxx::Expr* e)
     case cxx::Expr::Cond: {
         const sema::Type* ct = m_semaTypes.unqualified(t);
         int r = conditional(e, isClassType(ct) || e->semaLvalue);
+        // two functions of one type: the result is the chosen function, whose value is its address (row G72: it was
+        // loaded from the function's code)
+        if (ct->kind == sema::Type::Function) return r;
         if (e->semaLvalue && !isClassType(ct)) { LValue m; m.kind = LValue::Mem; m.addr = r; m.type = ct; return load(m, ct, line); }
         return r;
     }
@@ -4043,7 +4260,7 @@ void IrGen::initObject(const LValue& lv, const sema::Type* t, Symbol* var, cxx::
                 else break;
             }
             if (x->kind == cxx::Expr::Cond) keepTemporaries(tempsBefore);
-            else if (isClassType(exprType(x)) && !x->semaLvalue && m_temps.size() > tempsBefore) { m_cleanups.push_back(m_temps.back()); m_temps.pop_back(); }
+            else if (isClassType(exprType(x)) && (!x->semaLvalue || convTempCast(x)) && m_temps.size() > tempsBefore) { m_cleanups.push_back(m_temps.back()); m_temps.pop_back(); }   // (a cast's temporary of its conversion function's result, row G94)
         }
         return;
     }
@@ -4139,7 +4356,7 @@ void IrGen::localDecl(cxx::Decl* d)
             g.internal = !g.linkOnce;
             g.align = isReference(var->type) ? 8 : alignOf(vt);
             if (var->declAlign > g.align) g.align = var->declAlign;
-            bool scalarConstant = id.init.kind != cxx::Initializer::None && id.init.args.size() == 1 && id.init.args[0]->semaConst && vt->isScalar() && vt->kind != sema::Type::MemberPointer && !isReference(var->type) && !vt->isFloating();
+            bool scalarConstant = id.init.kind != cxx::Initializer::None && id.init.args.size() == 1 && id.init.args[0]->semaConst && !constantHasEffects(id.init.args[0], 0) && vt->isScalar() && vt->kind != sema::Type::MemberPointer && !isReference(var->type) && !vt->isFloating();
             if (scalarConstant) g.init = numText(sema::convertedConstant(m_semaTypes, id.init.args[0]->semaValue, id.init.args[0]->semaType, vt));   // in the variable's type
             // a table of constants and addresses is static data, built before anything runs (no guard)
             else if (id.init.kind != cxx::Initializer::None && !isReference(var->type) && !needsDtor(vt) && !var->initCtor) {
@@ -4282,7 +4499,7 @@ void IrGen::scopedStmt(cxx::Stmt* s, int line)
 
 // a declaration as the condition of if, while, for or switch: the variable is built (in the scope the caller
 // opened) and its value returned, a class object's through its conversion function; t receives the value's type
-int IrGen::conditionDecl(cxx::Decl* d, const sema::Type*& t, int line)
+int IrGen::conditionDecl(cxx::Decl* d, const sema::Type*& t, int line, cxx::Expr* chosen)
 {
     localDecl(d);
     Symbol* v = d->declarators.empty() || !d->declarators[0].decl ? 0 : d->declarators[0].decl->semaSym;
@@ -4290,6 +4507,9 @@ int IrGen::conditionDecl(cxx::Decl* d, const sema::Type*& t, int line)
     if (!v || m_slots.find(v) == m_slots.end()) return constant(0, t, line);
     LValue lv; lv.kind = LValue::Local; lv.local = m_slots[v]; lv.type = m_semaTypes.unref(v->type);
     const sema::Type* u = m_semaTypes.unqualified(m_semaTypes.unref(v->type));
+    // the condition of if, while and for: the variable through the conversion sema chose, as "if (x)" (row G82); a
+    // switch's through its conversion to an integral type (row G87)
+    if (chosen && u && u->kind == sema::Type::Class) { t = exprType(chosen); return value(chosen); }
     if (u && u->kind == sema::Type::Class && u->decl && u->decl->members) {
         Symbol* conv = 0;
         const std::vector<Symbol*>& ms = u->decl->members->order;
@@ -4318,7 +4538,7 @@ void IrGen::declLoop(cxx::Stmt* s, int cb, int next, int xb, int line)
     m_block = cb;
     openScope();
     const sema::Type* t = 0;
-    int c = toBool(conditionDecl(s->decl, t, line), t, line);
+    int c = toBool(conditionDecl(s->decl, t, line, s->expr), t, line);
     endFullExpr(line);
     store(okl, c, b, line);
     condbr(c, bb, latch, line);
@@ -4345,7 +4565,7 @@ void IrGen::stmt(cxx::Stmt* s)
     case cxx::Stmt::If: {
         int tb = m_out->newBlock("if.then"), eb = s->kids.size() > 1 ? m_out->newBlock("if.else") : -1, join = m_out->newBlock("if.end");
         openScope();   // a condition variable lives through both branches
-        if (s->decl) { const sema::Type* t = 0; int c = toBool(conditionDecl(s->decl, t, line), t, line); endFullExpr(line); condbr(c, tb, eb >= 0 ? eb : join, line); }
+        if (s->decl) { const sema::Type* t = 0; int c = toBool(conditionDecl(s->decl, t, line, s->expr), t, line); endFullExpr(line); condbr(c, tb, eb >= 0 ? eb : join, line); }
         else condition(s->expr, tb, eb >= 0 ? eb : join);
         m_block = tb; scopedStmt(s->kids[0], line); br(join, line);
         if (eb >= 0) { m_block = eb; scopedStmt(s->kids[1], line); br(join, line); }
@@ -4408,7 +4628,7 @@ void IrGen::stmt(cxx::Stmt* s)
         const sema::Type* st;   // the controlling value's type
         if (s->decl) {          // "switch (int y = ...)": y lives through the body
             openScope();
-            v = conditionDecl(s->decl, st, line);
+            v = conditionDecl(s->decl, st, line, s->expr);   // a class variable through sema's conversion (row G87)
             endFullExpr(line);
         } else {
             v = value(s->expr);
@@ -4416,6 +4636,7 @@ void IrGen::stmt(cxx::Stmt* s)
             endFullExpr(line);
             openScope();
         }
+        st = m_semaTypes.unref(st);   // "operator int&()": the value read through the reference
         const sema::Type* vt = m_semaTypes.unqualified(m_semaTypes.decay(st));
         if (!vt->isIntegral()) vt = m_semaTypes.basic(sema::Type::Int);
         cxx::Stmt* body = s->kids[0];
@@ -4605,7 +4826,8 @@ void IrGen::stmt(cxx::Stmt* s)
                     // a copy constructor that throws here calls terminate (C++98 15.5.1), as cl does
                     int term = -1;
                     const int tid = beginTerminateRegion(term, h->loc.line);
-                    copyConstruct(ct, addressOf(lv, h->loc.line), ev, h->loc.line);
+                    // (from the exception object as a const one, as cl: V(const V&) before V(V&), row G92)
+                    copyConstruct(ct, addressOf(lv, h->loc.line), ev, h->loc.line, m_semaTypes.qualified(ct, true, false));
                     endTerminateRegion(tid, term, h->loc.line);
                     if (needsDtor(ct)) registerCleanup(slot, ct, false, 0, h->loc.line);
                 } else if (ct->kind != sema::Type::Class && !isReference(var->type)) {
@@ -5007,7 +5229,10 @@ std::string IrGen::throwInfoFor(const sema::Type* t, int line)
         c.size = sizeOf(types[k]);
         c.scalar = !cls;
         c.virtualBases = cls && hasVbases(types[k]->decl);
-        Symbol* copy = cls && needsCopyCtor(types[k]) ? findSpecial(types[k]->decl, 'c') : 0;
+        // the copy function, as cl's: of the thrown class the one that copies a const object (V(const V&) before
+        // V(V&)), of a base class the one that copies a non-const one (V(V&) before V(const V&)) (row G92: the first
+        // one declared)
+        Symbol* copy = cls && needsCopyCtor(types[k]) ? findCopyCtor(types[k]->decl, k == 0 ? m_semaTypes.qualified(types[k], true, false) : types[k]) : 0;
         if (copy) {
             if (copy->params.size() != 1) unsupported(line, "a thrown class whose copy constructor has default arguments (--eh=cl)");
             need(copy);
@@ -5611,7 +5836,9 @@ void IrGen::constructorInit(Symbol* fn, cxx::Decl* def)
             continue;
         }
         const sema::Type* fu = m_semaTypes.unqualified(ft);
-        if ((fu->kind == sema::Type::Class && fu->decl) || (fu->kind == sema::Type::Array && isClassType(fu->inner))) {
+        const sema::Type* fe = fu;   // an array's element through every dimension: V x[2][2] (row G106)
+        while (fe->kind == sema::Type::Array) fe = m_semaTypes.unqualified(fe->inner);
+        if ((fu->kind == sema::Type::Class && fu->decl) || (fu->kind == sema::Type::Array && isClassType(fe))) {
             int faddr = emit(fa);
             size_t nargs = mi ? mi->args.size() : 0;
             if (mi && nargs == 0) valueInit(fu->kind == sema::Type::Class && mi->semaSym && mi->semaSym->isConstructor && mi->semaSym->ownerClass == fu->decl ? mi->semaSym : 0, fu, faddr, true, mi->loc.line);
@@ -5746,6 +5973,12 @@ void IrGen::genImplicit(Symbol* fn)
         const int other = 1;   // after this (the "most derived" flag is the last parameter)
         IrInst ld = make(IrInst::LoadLocal, 0, line); ld.type = m_out->locals[static_cast<size_t>(other)].type; ld.args.push_back(IrOperand::local(other, m_out->locals[static_cast<size_t>(other)].type));
         int src = emit(ld);
+        // the members and bases of a copy constructor are copied from the source's subobjects with the cv of its
+        // parameter: S(const S&) copies v by V(const V&) before V(V&) (12.8/8, row G92: the first copy constructor)
+        // (12.8/5: the implicit one takes a non-const S& when a base's or a member's copy constructor does; sema
+        // declares it const always, row G104)
+        const sema::Type* p0 = fn->params.empty() || !fn->params[0]->type ? 0 : fn->params[0]->type;
+        const bool srcConst = p0 && isReference(p0) && p0->inner->isConst && (assign || constCopyable(cls, 0)), srcVolatile = p0 && isReference(p0) && p0->inner->isVolatile;
         if (hasVbases(cls) && !assign && m_vbFlagSlot >= 0) {
             // the most derived object's copy: vbptrs and virtual bases first (the source's found through its vbptr)
             const sema::Type* it = m_semaTypes.basic(sema::Type::Int);
@@ -5759,7 +5992,7 @@ void IrGen::genImplicit(Symbol* fn)
                 int d = subobject(self, ct, "vbase " + base->name, cls->vbaseOffsets[v], base->type, line);
                 const int s = toBase(src, cls, base, line);
                 m_ctorFlag = 0;
-                copyConstruct(base->type, d, s, line);
+                copyConstruct(base->type, d, s, line, m_semaTypes.qualified(base->type, srcConst, srcVolatile));
                 m_ctorFlag = 1;
             }
             br(jb, line);
@@ -5776,7 +6009,7 @@ void IrGen::genImplicit(Symbol* fn)
             int d = subobject(self, ct, "base " + base->name, cls->bases[b].offset, base->type, line);
             int s = subobject(src, ct, "base " + base->name, cls->bases[b].offset, base->type, line);
             m_ctorFlag = 0;
-            if (assign) copyAssign(base->type, d, s, line); else copyConstruct(base->type, d, s, line);
+            if (assign) copyAssign(base->type, d, s, line); else copyConstruct(base->type, d, s, line, m_semaTypes.qualified(base->type, srcConst, srcVolatile));
             m_ctorFlag = 1;
         }
         if (!assign) storeVptr(cls, self, line);
@@ -5787,7 +6020,7 @@ void IrGen::genImplicit(Symbol* fn)
             int s = subobject(src, ct, fld->name, fld->offset, ft, line);
             if (isReference(fld->type)) copyBytes(d, s, 8, line);
             else if (assign) copyAssign(ft, d, s, line);
-            else copyConstruct(ft, d, s, line);
+            else copyConstruct(ft, d, s, line, fld->isMutable ? ft : m_semaTypes.qualified(ft, ft->isConst || srcConst, ft->isVolatile || srcVolatile));
         }
         if (assign) {
             IrInst r = make(IrInst::Ret, 0, line);
@@ -6355,7 +6588,7 @@ void IrGen::registerMetadata(X86Module& x86, bool msvc)
             // constantData, which converts it exactly as cl does ("double d = 0xFFFFFFFFu;", "bool b = 0.5;")
             const sema::Type* st = m_semaTypes.unqualified(m_semaTypes.unref(s->type));
             const sema::Type* it0 = s->init ? m_semaTypes.unqualified(m_semaTypes.unref(exprType(s->init))) : 0;
-            if (s->init && s->init->semaConst && scalar && st && !st->isFloating() && st->kind != sema::Type::Bool && st->kind != sema::Type::MemberPointer && it0 && (it0->isIntegral() || it0->isPointer())) { g.init = numText(sema::convertedConstant(m_semaTypes, s->init->semaValue, it0, st)); if (foldedMember) g.readOnly = true; }
+            if (s->init && s->init->semaConst && !constantHasEffects(s->init, 0) && scalar && st && !st->isFloating() && st->kind != sema::Type::Bool && st->kind != sema::Type::MemberPointer && it0 && (it0->isIntegral() || it0->isPointer())) { g.init = numText(sema::convertedConstant(m_semaTypes, s->init->semaValue, it0, st)); if (foldedMember) g.readOnly = true; }
             else if (staticInit(s, g)) {}   // constants and addresses: static data, as cl emits a constant table
             else if ((isClassType(s->type) || m_semaTypes.unref(s->type)->kind == sema::Type::Array) && !isReference(s->type)) dynamic = s->initCtor != 0 || s->init != 0 || needsDefaultCtor(s->type);   // an array of classes too (`Leaf2 g2[2]`)
             else dynamic = s->init != 0;
@@ -6418,7 +6651,13 @@ void IrGen::genInitializer()
         m_fn = m_initSymbol;
         m_slots.clear(); m_loops.clear(); m_tryStack.clear(); m_tryCount = 0;
         prologue(m_initSymbol);
-        for (size_t i = 0; i < m_dynamicGlobals.size(); ++i) initGlobal(m_dynamicGlobals[i]);
+        // in the order of their definitions (3.6.2/1; row G96: of their first declarations, "extern int g1;" or a
+        // static data member's declaration in its class); kept as they are when one has no recorded place
+        std::vector<Symbol*> order = m_dynamicGlobals;
+        bool placed = true;
+        for (size_t i = 0; i < order.size(); ++i) if (order[i]->defOrder <= 0) placed = false;
+        if (placed) std::stable_sort(order.begin(), order.end(), definedBefore);
+        for (size_t i = 0; i < order.size(); ++i) initGlobal(order[i]);
         returnSequence(m_initSymbol->loc.line);
         emit(make(IrInst::Ret, 0, m_initSymbol->loc.line));
         finishFunction(m_initSymbol->loc.line);
@@ -6487,6 +6726,7 @@ bool IrGen::constantData(const sema::Type* t, cxx::Expr* x, std::vector<IrDataIt
     if (!u || depth > 16 || isReference(t)) return false;
     while (x && x->kind == cxx::Expr::Paren && x->kids.size() == 1) x = x->kids[0];
     if (x && x->kind == cxx::Expr::Error) return false;
+    if (x && constantHasEffects(x, 0)) return false;   // its object is evaluated at run time (row G70; a folded double too)
     const int size = sizeOf(u);
     if (size <= 0) return false;
     if (u->kind == sema::Type::Array && x && x->kind == cxx::Expr::StringLit) {

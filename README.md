@@ -80,7 +80,7 @@ dashed box = base class not defined in the parsed files.
 --text-only      write only the .txt, health and symbol files
 --stdout         print the text report, write nothing
 --health         print the health report, write nothing
---version        print the release (6.0) and exit
+--version        print the release (6.1.13) and exit
 --strict         exit code 3 when the health check finds errors (for build scripts)
 -O0 .. -O3       version 3 optimisation level (default -O0)
 --no-compile     skip version 3 and 4
@@ -631,6 +631,8 @@ repository root lists the CRC32 (IEEE, as zip and PNG use) and size of every tra
 CR LF taken as LF so that a checkout with either line ending matches; `sandbox\scripts\crc32.ps1` verifies a
 checkout against it and exits 1 on any difference,
 `crc32.ps1 -Write` recomputes it, the last step before a release commit. The git tag `v6.0` marks the release.
+From 6.1.8 (2026-12-03) every commit on main is the next 6.1.x release, tagged `v6.1.x`, and
+`cppparse --version` prints it from 6.1.10.
 
 **Release gate.** `sandbox\scripts\harness.ps1` runs the release checks in order, each in its own PowerShell
 process, prints one `PASS` or `FAIL` line per check with its time (a failure also prints the end of its log; the

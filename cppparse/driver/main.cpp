@@ -71,8 +71,8 @@ using namespace cppparse;
 
 namespace {
 
-const char* const kVersion = "6.0";   // the release: --version prints it, crc32.txt at the repository root lists the files of it
-const char* const kUsageLine = "cppparse 6.0 - C++98 project reader and report generator\n\nusage: cppparse [options] <input>...\n";
+const char* const kVersion = "6.1.13";   // the release: --version prints it, crc32.txt at the repository root lists the files of it
+const char* const kUsageLine = "cppparse 6.1.13 - C++98 project reader and report generator\n\nusage: cppparse [options] <input>...\n";
 
 // -g: the preprocessor tells of every file it reads; each one's SHA-256, of those very bytes, goes into the module's
 // description under the name a line table gives the file, and from there into the object's file table (CvFiles)
@@ -104,7 +104,7 @@ void usage()
         "  <input>          .sln | .vcxproj | .vcproj | folder | header/source files\n"
         "\n"
         "options:\n"
-        "  --version        print the release (6.0) and exit\n"
+        "  --version        print the release (6.1.13) and exit\n"
         "  -o <dir>         output directory (default: next to the first input)\n"
         "  -n <name>        base name of the output files (default: input name)\n"
         "  --exclude <dir>  a folder input's scan skips this folder and everything under it (may be repeated;\n"

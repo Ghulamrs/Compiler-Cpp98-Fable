@@ -18,9 +18,14 @@ $ErrorActionPreference = "Stop"
 $Sandbox = $PSScriptRoot
 $Src     = Split-Path $Sandbox -Parent
 
-# --- toolset locations (newest MSVC toolset and Windows SDK found) ---------
+# --- toolset locations (Visual Studio's default MSVC toolset, scripts\toolset.ps1 tells why; the newest Windows SDK) ---
 $VsRoot  = "D:\Microsoft Visual Studio 2026"
-$MsvcVer = (Get-ChildItem "$VsRoot\VC\Tools\MSVC" | Sort-Object Name | Select-Object -Last 1).Name
+$MsvcVer = ""
+$MsvcDefault = "$VsRoot\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+if (Test-Path $MsvcDefault) { $MsvcVer = "$(Get-Content $MsvcDefault -TotalCount 1)".Trim() }
+if ($MsvcVer -eq "" -or -not (Test-Path "$VsRoot\VC\Tools\MSVC\$MsvcVer\bin\Hostx64\x64\cl.exe")) {
+    $MsvcVer = (Get-ChildItem "$VsRoot\VC\Tools\MSVC" | Where-Object { Test-Path "$($_.FullName)\bin\Hostx64\x64\cl.exe" } | Sort-Object Name | Select-Object -Last 1).Name
+}
 $Msvc    = "$VsRoot\VC\Tools\MSVC\$MsvcVer"
 $SdkRoot = "C:\Program Files (x86)\Windows Kits\10"
 $SdkVer  = (Get-ChildItem "$SdkRoot\Include" | Sort-Object Name | Select-Object -Last 1).Name

@@ -389,7 +389,10 @@ std::string SemaMangler::function(const sema::Symbol& f, long thunk, const sema:
     if (tmpl) {
         bool ok = ctor;
         std::string base = ctor ? std::string("?0") : tmpl->name;
-        if (!ctor && base.compare(0, 8, "operator") == 0) {
+        // a conversion function template's specialisation is "?B" with its arguments (cl: ??$?BH@G@@QEBAAEAHXZ for
+        // G::operator<int> int &; row G100)
+        if (!ctor && tmpl->isConversion) { base = "?B"; ok = true; }
+        else if (!ctor && base.compare(0, 8, "operator") == 0) {
             std::string code = operatorCode(base, ok);
             if (ok) base = "?" + code;
         }

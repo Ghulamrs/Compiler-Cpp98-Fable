@@ -164,7 +164,8 @@ struct Expr {
     bool               semaConst;   // a constant expression
     int64              semaValue;   // its value when semaConst (see Sema.hpp, Symbol::constValue)
     const sema::Type*  semaOperand; // Typeid: the type the operand names or has (typeid(int), typeid(x)); New: the array type a typedef names (new A3)
-    Expr() : kind(Error), type(0), arrayDelete(false), hasInit(false), arrowMember(false), globalScope(false), semaType(0), semaSym(0), semaLvalue(false), semaConst(false), semaValue(0), semaOperand(0) {}
+    sema::Symbol*      semaCtor;    // the converting constructor the implicit conversion of this operand to a class goes through (Sema::converted; row G182)
+    Expr() : kind(Error), type(0), arrayDelete(false), hasInit(false), arrowMember(false), globalScope(false), semaType(0), semaSym(0), semaLvalue(false), semaConst(false), semaValue(0), semaOperand(0), semaCtor(0) {}
 };
 
 
@@ -268,8 +269,9 @@ struct Decl {
     std::vector<Decl*>          decls;         // Namespace / LinkageSpec members; Template: the one declaration
     std::vector<TemplateParam*> templateParams;
     bool                        explicitSpecialization;   // template <>
+    bool                        braced;                   // LinkageSpec: extern "C" { ... } (7.5/7: the other form is as if extern)
     sema::Symbol*               semaSym;        // Function / Class / Enum / Namespace / Template: the symbol (stage 3)
-    Decl() : kind(Empty), access(AccessDefault), declarator(0), body(0), classDef(0), enumDef(0), explicitSpecialization(false), semaSym(0) {}
+    Decl() : kind(Empty), access(AccessDefault), declarator(0), body(0), classDef(0), enumDef(0), explicitSpecialization(false), braced(false), semaSym(0) {}
 };
 
 struct ClassDecl {
@@ -340,6 +342,7 @@ void countTranslationUnit(const TranslationUnit& tu, Counts& out);
 Decl*      cloneDecl(const Decl* d, CxxArena& arena);
 ClassDecl* cloneClassDecl(const ClassDecl* c, CxxArena& arena);
 Expr*      cloneExpr(const Expr* e, CxxArena& arena);
+TypeId*    cloneTypeId(const TypeId* t, CxxArena& arena);   // (fresh expressions: a partial specialisation's pattern ordered, row G32)
 
 } // namespace cxx
 } // namespace cppparse

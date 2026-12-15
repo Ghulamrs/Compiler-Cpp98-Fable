@@ -133,6 +133,7 @@ private:
     bool constantHasEffects(cxx::Expr* e, int depth) const;   // a folded constant whose object expression is evaluated (row G70)
     bool convRefCast(cxx::Expr* cast, const sema::Type* castType) const;   // a reference cast bound to what its conversion function returns (row G73)
     bool convTempCast(cxx::Expr* cast) const;   // a const reference cast bound to a temporary of its conversion function's result (row G94)
+    bool ctorTempCast(cxx::Expr* cast) const;   // a const reference cast bound to a temporary its class's converting constructor builds (row G147)
     bool isBaseOf(sema::Symbol* derived, sema::Symbol* base) const { int o = 0, i = 0, r = 0; return baseOffset(derived, base, o) || virtualBasePath(derived, base, i, r); }
     static bool hasVbases(const sema::Symbol* cls) { return cls && !cls->vbases.empty(); }
     int  toBase(int addr, sema::Symbol* derived, sema::Symbol* base, int line);
@@ -209,8 +210,11 @@ private:
     // srcType: the type of the object copied, whose cv chooses between the copy constructors (row G68); 0: the first
     void copyConstruct(const sema::Type* t, int dst, int src, int line, const sema::Type* srcType = 0);
     sema::Symbol* findCopyCtor(sema::Symbol* cls, const sema::Type* srcType) const;
-    bool constCopyable(sema::Symbol* cls, int depth) const;   // the copy constructor copies a const object (12.8/5, row G92)
-    void copyAssign(const sema::Type* t, int dst, int src, int line);
+    sema::Symbol* findCopyAssign(sema::Symbol* cls, const sema::Type* srcType) const;   // likewise of operator= (row G108)
+    sema::Symbol* findCopySpecial(sema::Symbol* cls, const sema::Type* srcType, bool assign) const;
+    // the copy constructor (assign: the copy assignment operator) copies a const object (12.8/5, 12.8/10; rows G92, G108)
+    bool constCopyable(sema::Symbol* cls, int depth, bool assign = false) const;
+    void copyAssign(const sema::Type* t, int dst, int src, int line, const sema::Type* srcType = 0);
     void constructDefault(const sema::Type* t, int addr, int line);
     // T() (C++03 8.5/5, as cl): zeroed unless a user-declared constructor builds it; complete false for a base
     // subobject (only its own bytes); ctor: the constructor sema chose, or 0
@@ -240,6 +244,11 @@ private:
     void leaveScopes(size_t depth, int line);
     void endFullExpr(int line, size_t from = 0);
     void keepTemporaries(size_t from);
+    // the temporary a reference bound directly to init keeps (12.2/5): moved from the full-expression's to the scope's
+    void keepBoundTemporary(cxx::Expr* init, size_t from);
+    void boundTemporaryTypes(cxx::Expr* x, std::vector<const sema::Type*>& types, bool& conditional);
+    // a class prvalue built in static storage of the module (a static reference's temporary, rows G112, G122)
+    void staticTemporary(const std::string& name, cxx::Expr* x, const sema::Type* ot, int line);
     void handlerCleanups(size_t mark, int line);
     void tryStatementCl(cxx::Stmt* s, int line);                        // a try statement in cl's exception model (--eh=cl)
     // the table model's object regions on m_tryStack: an entry e <= -2 is the cleanup m_flagged[-2 - e]
@@ -342,7 +351,7 @@ private:
     void   redirectBranches(int startBlock, size_t firstBlock, int from, int to);
     int    conditional(cxx::Expr* e, bool byAddr);
     int    call(cxx::Expr* e, int sretAddr = -1);
-    int    operatorCall(cxx::Expr* e);
+    int    operatorCall(cxx::Expr* e, int sretAddr = -1);   // sretAddr: where a class result is built (row G112)
     int    adjustThis(sema::Symbol* fn, int objAddr, const sema::Type* objType, int line);
     int    rvalue(int r, cxx::Expr* e, int line);
     int    conversionCall(cxx::Expr* e, int line);   // a cast through the conversion function e->semaSym, converted on to the cast's type
@@ -465,6 +474,8 @@ private:
     JumpState jumpState(int block, int line) const;
     void      gotoExit(const JumpState& from, const JumpState& to, const std::string& label);
     std::vector<Cleanup>       m_temps;         // temporaries of the current full expression
+    cxx::Expr*                 m_placed;        // a class prvalue already built in m_placedAt (row G122), or 0
+    LValue                     m_placedAt;
     std::vector<Cleanup>       m_flagged;       // every cleanup of the function, for the unwind handlers
     std::vector<int>           m_dtorParts;     // a destructor: its members and bases (indexes into m_flagged)
     int                        m_inPad;         // > 0 while a landing pad is generated: no cleanups are registered

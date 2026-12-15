@@ -170,13 +170,15 @@ out:
     return 50;
 }
 
-// a class result built in a handler
+// a class result built in a handler. The handler's parameter is a reference: cl 19.52.37029 and 19.53.36930 read a
+// by-value parameter as 0 at /O1 and /O2 in a handler that returns a class ("5 7" for "6 8"; row G210), and this
+// program's reference is cl's build. The by-value form is sample-front/handler-result.cpp, checked against cl /Od
 Plain FN(catchResult)(void (*f)(int))
 {
     Plain p;
     p.a = 1; p.b = 2;
     try { f(0); }
-    catch (int v) { p.a = v + 5; p.b = v + 7; return p; }
+    catch (const int& v) { p.a = v + 5; p.b = v + 7; return p; }
     return p;
 }
 

@@ -80,7 +80,7 @@ dashed box = base class not defined in the parsed files.
 --text-only      write only the .txt, health and symbol files
 --stdout         print the text report, write nothing
 --health         print the health report, write nothing
---version        print the release (6.1.13) and exit
+--version        print the release (6.1.38) and exit
 --strict         exit code 3 when the health check finds errors (for build scripts)
 -O0 .. -O3       version 3 optimisation level (default -O0)
 --no-compile     skip version 3 and 4
@@ -616,6 +616,14 @@ newer Visual Studio retargets it on opening, and MSBuild builds it with
 msbuild cpp\cppparse.sln /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145
 ```
 
+**The reference compiler.** The scripts build cppparse and every cl-built reference with the toolset Visual
+Studio defaults to (`VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt`, its newest release toolset), and
+with the newest toolset folder that holds `cl.exe` only where that file names none (`scripts\toolset.ps1`,
+`build-cppparse.ps1`, `build.ps1`). Up to 2026-12-11 that was cl 19.52.36725, the compiler the rows of
+`docs/next-targets.md` were measured against; on that day Visual Studio 18.12 replaced it with cl 19.52.37029
+(toolset 14.52.37025) and installed the preview toolset 14.53.36930 beside it. The preview is not used: cl
+19.53.36930 places a trailing empty base class otherwise than cl 19.52 does (row G193, `examples/sample-layout`),
+and the folder with the highest number, which the scripts took before, is now the preview's.
 **The self-host owns its runtime** (row P1 stage 3, level 1 of `docs/design-selfhost.md`). `selfhost.ps1` compiles
 `runtime/cppparse_rt.cpp` with the compiler of each generation, at the generation's `-O` and always `--eh=table` (the
 object has no construct of a model and so no mark), into the folder beside libcpp's object: every object of

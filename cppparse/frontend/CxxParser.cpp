@@ -1099,6 +1099,7 @@ Decl* Parser::linkageSpec(Loc here)
     advance();
     Access acc = AccessDefault;
     if (accept("{")) {
+        d->braced = true;
         while (!at("}") && !atEnd()) { if (accept(";")) continue; Decl* m = declaration(false, acc); if (m) d->decls.push_back(m); }
         if (!expect("}", "here the end of the linkage specification")) return 0;
     } else {

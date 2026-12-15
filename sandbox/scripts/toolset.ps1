@@ -5,7 +5,16 @@ $Sandbox = Split-Path $PSScriptRoot -Parent
 $Src     = Split-Path $Sandbox -Parent
 $Exe     = "$Sandbox\cppparse.exe"
 $VsRoot  = "D:\Microsoft Visual Studio 2026"
-$MsvcVer = (Get-ChildItem "$VsRoot\VC\Tools\MSVC" | Sort-Object Name | Select-Object -Last 1).Name
+# the reference toolset is the one Visual Studio defaults to (VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt:
+# the newest release toolset), not the folder with the highest number: Visual Studio 18.12 (2026-12-11) installs the
+# preview toolset 14.53 beside 14.52, and cl 19.53 places a trailing empty base class otherwise than cl 19.52 (row
+# G193). Without that file, or when it names a folder without cl.exe, the newest folder that holds cl.exe
+$MsvcVer = ""
+$MsvcDefault = "$VsRoot\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+if (Test-Path $MsvcDefault) { $MsvcVer = "$(Get-Content $MsvcDefault -TotalCount 1)".Trim() }
+if ($MsvcVer -eq "" -or -not (Test-Path "$VsRoot\VC\Tools\MSVC\$MsvcVer\bin\Hostx64\x64\cl.exe")) {
+    $MsvcVer = (Get-ChildItem "$VsRoot\VC\Tools\MSVC" | Where-Object { Test-Path "$($_.FullName)\bin\Hostx64\x64\cl.exe" } | Sort-Object Name | Select-Object -Last 1).Name
+}
 $Msvc    = "$VsRoot\VC\Tools\MSVC\$MsvcVer"
 $SdkRoot = "C:\Program Files (x86)\Windows Kits\10"
 $SdkVer  = (Get-ChildItem "$SdkRoot\Include" | Sort-Object Name | Select-Object -Last 1).Name

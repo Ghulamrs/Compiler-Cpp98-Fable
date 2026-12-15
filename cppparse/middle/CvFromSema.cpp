@@ -217,6 +217,12 @@ std::string CvFromSema::functionName(const Symbol* fn)
     std::string name;
     if (ctor && owner) name = ownName(owner, InProcedure, 0);                        // "Outer<int>::Outer<int>"
     else if (fn->isDestructor && owner) name = "~" + ownName(owner, InProcedure, 0);
+    else if (fn->isConversion && tmpl && fn->type && fn->type->kind == sema::Type::Function) {
+        // a conversion function template's specialisation: the arguments before the type (cl: "G::operator<int> int &";
+        // row G100)
+        name = CvNames::templateId("operator", templateArguments(fn, InProcedure, 0)) + " " + typeName(fn->type->inner);
+        return CvNames::scoped(scopeName(fn->scope, false, InProcedure, 0), name);
+    }
     else if (fn->isConversion && fn->type && fn->type->kind == sema::Type::Function) name = CvNames::conversionOperator(typeName(fn->type->inner));
     else name = tmpl ? tmpl->name : fn->name;
     if (tmpl) name = CvNames::templateId(name, templateArguments(fn, InProcedure, 0));

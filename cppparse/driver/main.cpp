@@ -71,8 +71,8 @@ using namespace cppparse;
 
 namespace {
 
-const char* const kVersion = "6.1.13";   // the release: --version prints it, crc32.txt at the repository root lists the files of it
-const char* const kUsageLine = "cppparse 6.1.13 - C++98 project reader and report generator\n\nusage: cppparse [options] <input>...\n";
+const char* const kVersion = "6.1.38";   // the release: --version prints it, crc32.txt at the repository root lists the files of it
+const char* const kUsageLine = "cppparse 6.1.38 - C++98 project reader and report generator\n\nusage: cppparse [options] <input>...\n";
 
 // -g: the preprocessor tells of every file it reads; each one's SHA-256, of those very bytes, goes into the module's
 // description under the name a line table gives the file, and from there into the object's file table (CvFiles)
@@ -104,7 +104,7 @@ void usage()
         "  <input>          .sln | .vcxproj | .vcproj | folder | header/source files\n"
         "\n"
         "options:\n"
-        "  --version        print the release (6.1.13) and exit\n"
+        "  --version        print the release (6.1.38) and exit\n"
         "  -o <dir>         output directory (default: next to the first input)\n"
         "  -n <name>        base name of the output files (default: input name)\n"
         "  --exclude <dir>  a folder input's scan skips this folder and everything under it (may be repeated;\n"
@@ -511,7 +511,7 @@ int cppparseMain(int argc, char* argv[])
                 const std::vector<sema::Diag>& sd = sema.diagnostics();
                 for (size_t k = 0; k < sd.size() && k < 30; ++k)
                     std::cout << "  " << (sd[k].loc.file < static_cast<int>(pp.files().size()) ? pp.files()[static_cast<size_t>(sd[k].loc.file)] : "?") << "(" << sd[k].loc.line << "): "
-                              << (sd[k].severity == sema::Diag::Error ? "error" : "warning") << " " << sd[k].code << ": " << sd[k].message << "\n";
+                              << (sd[k].severity == sema::Diag::Error ? "error" : sd[k].severity == sema::Diag::Note ? "note" : "warning") << " " << sd[k].code << ": " << sd[k].message << "\n";
                 totalErrors += sema.errorCount();
                 std::string base = joinPath(outDir.empty() ? "." : outDir, outName.empty() ? stemName(inputs[i]) : outName + (inputs.size() > 1 ? "-" + intToString(static_cast<int>(i)) : ""));
                 std::vector<std::string> written;

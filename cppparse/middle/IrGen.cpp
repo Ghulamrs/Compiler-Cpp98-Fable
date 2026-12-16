@@ -5260,6 +5260,16 @@ void IrGen::need(Symbol* fn)
         if (std::find(m_failedUsed.begin(), m_failedUsed.end(), fn) == m_failedUsed.end()) m_failedUsed.push_back(fn);
         return;
     }
+    if (fn->bodyParked) {
+        // (row G134) a member of an instantiation whose body sema never analysed, because it saw no use of it: a call
+        // only code generation makes. An error of the unit (nothing is written), never a function without its body
+        if (std::find(m_parkedUsed.begin(), m_parkedUsed.end(), fn) != m_parkedUsed.end()) return;
+        m_parkedUsed.push_back(fn);
+        sema::Diag d; d.code = "S128"; d.loc = fn->loc;
+        d.message = "internal: '" + fn->qualifiedName() + "' is called, but the analysis saw no use of it and did not instantiate its body";
+        m_refusals.push_back(d);
+        return;
+    }
     if (fn->isImplicit || (fn->hasBody && fn->definition)) m_queue.push_back(fn);
 }
 

@@ -236,8 +236,15 @@ struct Symbol {
     int           bitWidth, bitOffset;   // bit-field: its width (-1: not a bit-field) and first bit in the unit at offset
     // the order of declaration in the unit: the symbol's number in creation order, and for a function defined in the
     // source (no instantiation) the number of symbols there were when its definition was declared: what a name in
-    // its body may see of the namespace-scope declarations (3.4.1; row G170), -1 otherwise
-    int           declSeq, defSeq;
+    // its body may see of the namespace-scope declarations (3.4.1; row G170), -1 otherwise; for a class defined in the
+    // source the number of symbols where its definition ends (endSeq: a member function defined in the class sees
+    // what the namespace declares up to there, 3.3.6/1, 3.4.1/8, /9; row G187), -1 otherwise. fromInstantiation: made
+    // by an instantiation (a friend a class template's instantiation declares), seen wherever the unit names it.
+    // visibleSeq: for a function first declared as a friend in a class, the number of symbols where the namespace
+    // declares it (7.3.1.2/3: from there ordinary lookup finds it), -1 otherwise; outerLimit: for a local class, the
+    // limit of the body it is declared in (Sema::m_lookupLimit), which its members' bodies keep, -1 otherwise
+    int           declSeq, defSeq, endSeq, visibleSeq, outerLimit;
+    bool          fromInstantiation;
     // a member of an anonymous union or struct, seen as a member of the enclosing class: the unnamed member
     // holding the anonymous object and the member of it this symbol names (offset = anonHost's + anonOf's)
     Symbol*       anonHost;
@@ -258,6 +265,10 @@ struct Symbol {
                                           // it is never generated; a use of it is an error (14.7.1)
     bool          isExplicitInstantiation; // function named by an explicit instantiation definition (14.7.2): analysed and
                                           // generated as any function, so that the unit emits its COMDAT for the others
+    // 14.7.1/1, /9 (row G134): an ordinary member function of an instantiation is analysed once something uses it
+    // (Sema::noteUse sets bodyNeeded); until then its queued body is parked (bodyParked): never analysed for a class
+    // nobody calls it for (a body naming L2<L2<A> > instantiated without end when every member was analysed)
+    bool          bodyNeeded, bodyParked;
     // 14.7.3/6: an explicit specialisation must be declared before the first use that would instantiate it (cl C2908)
     bool          instantiationUsed;      // an implicit instantiation (class, function, member of a class template's
                                           // instantiation) whose definition the declarations so far needed
@@ -316,6 +327,10 @@ struct Scope {
     std::map<std::string, std::vector<Symbol*> > names;     // overload sets
     std::vector<Symbol*>                       order;       // declaration order
     std::vector<Scope*>                        usingDirectives;
+    // (row G187) where each using-directive of a namespace scope and each using-declaration of one stands in the unit
+    // (the number of symbols there): a function body before it does not see through it
+    std::vector<int>                           usingDirectiveSeq;
+    std::map<const Symbol*, int>               usingDeclSeq;
     int                                        blockIndex;  // Block: the n-th block scope of its function (0: the body), for the names of local classes
     Scope() : kind(Block), parent(0), owner(0), blockIndex(0) {}
     void add(Symbol* s) { names[s->name].push_back(s); order.push_back(s); }
@@ -437,7 +452,9 @@ private:
     // member-pointer models (memberPointerSizeUse)
     // specOrder: the explicit specialisations declared before the body (0x7FFFFFFF for an instantiation's, which
     // is compiled after the unit)
-    struct PendingBody { Symbol* fn; cxx::Decl* def; Scope* scope; int order; int specOrder; };
+    // seq: the number of symbols where it was queued in the declaration pass, for what its names see (row G187;
+    // -1: made by an instantiation or while bodies are analysed)
+    struct PendingBody { Symbol* fn; cxx::Decl* def; Scope* scope; int order; int specOrder; int seq; };
     void   queueBody(PendingBody pb);
     void   memberPointerSizeUse(const Type* t);
     void   analyzeBodies();
@@ -445,6 +462,10 @@ private:
     // and a function template specialisation, is analysed tentatively; errors in its body count only when it
     // is reachable from code that is not itself tentative
     bool   isLazyMember(const Symbol* fn) const;
+    // (row G134) of those, the ordinary member functions are analysed only once used (14.7.1/1, /9): their bodies wait
+    // in m_parked until noteUse names them. Not the special members, conversion functions, operator=, new and delete,
+    // which code generation calls without sema seeing a use, nor a function template's specialisation (made by a use)
+    bool   parksBody(const Symbol* fn) const;
     void   noteUse(Symbol* used);           // m_currentFunction (0 at namespace scope) refers to used
     // 14.7.3/6. specializationUse: s (a class, a function, a static data member) is needed defined here: in the
     // declaration pass an implicit instantiation is marked used, so that an explicit specialisation declared
@@ -642,6 +663,15 @@ private:
     int                        m_bodyOrder;       // the order of the body being analysed (-1: declaration pass)
     int                        m_initSeq;         // the Symbol::declSeq of the variable whose initialiser is analysed (-1: none)
     int                        m_declSeqEnd;      // the number of symbols when the declaration pass ended (analyzeBodies)
+    // (row G187) the body analysed sees the namespace-scope declarations with a lower Symbol::declSeq only (-1: all;
+    // bodyLookupLimit), as a name is looked up where it is used (3.4.1/1, /4, 3.4.2): lookupInScope, adlCandidates
+    int                        m_lookupLimit;
+    int    bodyLookupLimit(const Symbol* fn, Scope* enclosing) const;
+    int    lookupLimitAt(int seq, Scope* enclosing) const;
+    bool   laterThanUse(const Symbol* s) const { return m_lookupLimit >= 0 && s->declSeq >= m_lookupLimit && s->declSeq < m_declSeqEnd && !s->fromInstantiation; }
+    // the same for a place seq in the unit (a using-directive's, a using-declaration's, a friend's namespace declaration)
+    bool   laterPlace(int seq) const { return m_lookupLimit >= 0 && seq >= m_lookupLimit && seq < m_declSeqEnd; }
+    void   markInstantiated(size_t firstSymbol);
     int                        m_specOrder;       // explicit specialisations declared so far
     int                        m_bodySpecOrder;   // those declared before the body being analysed
     std::vector<Symbol*>       m_instantiating;   // the class instantiations being declared, innermost last
@@ -659,8 +689,10 @@ private:
     std::map<std::pair<Symbol*, Symbol*>, bool> m_partialOrder;   // partialAtLeastAsSpecialized's answers (they do not depend on the arguments)
     std::set<Symbol*>          m_ambiguityReported;     // instantiations S166 was reported for
     bool                       m_instantiationOverflow; // the limit was reported once
+    bool                       m_lateMemberDefinition;  // declaring a member definition for instantiations made before it (row G134)
     std::map<Symbol*, std::set<Symbol*> > m_uses;          // function (0: namespace scope) -> functions it refers to
     std::set<Symbol*>                     m_lazyMembers;   // members analysed tentatively
+    std::map<Symbol*, PendingBody>        m_parked;        // their bodies not needed yet (Symbol::bodyParked; row G134)
     std::map<Symbol*, std::vector<Diag> > m_held;          // their held-back diagnostics
     // nodes sema adds to the tree (instantiation copies, conversion wrappers) live in the translation
     // unit's arena when one is given, so they outlive this object; m_cloneArena is the fallback

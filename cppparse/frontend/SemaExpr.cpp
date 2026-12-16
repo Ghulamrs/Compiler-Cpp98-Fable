@@ -1330,9 +1330,21 @@ bool Sema::deduceTemplateId(const cxx::NameComponent& c, Symbol* tmpl, const Typ
     return true;
 }
 
+namespace {
+// (row G187) what an instantiation declares sees the whole unit, as before, whatever body it is made from
+struct UnlimitedLookup {
+    int& limit; int saved;
+    explicit UnlimitedLookup(int& l) : limit(l), saved(l) { limit = -1; }
+    ~UnlimitedLookup() { limit = saved; }
+private:
+    UnlimitedLookup& operator=(const UnlimitedLookup&);
+};
+}
+
 Symbol* Sema::instantiateFunctionTemplate(Symbol* tmpl, const std::vector<cxx::Expr*>& args, size_t firstArg, Scope* in, const cxx::Loc& loc, const std::vector<cxx::TemplateArg>* explicitArgs)
 {
     (void)loc;
+    UnlimitedLookup unlimited(m_lookupLimit);
     cxx::Decl* decl = tmpl->declAst;
     if (!decl) return 0;
     cxx::Declarator* dcl = decl->kind == cxx::Decl::Function ? decl->declarator : (decl->declarators.empty() ? 0 : decl->declarators[0].decl);
@@ -3183,9 +3195,46 @@ void Sema::handlerOrder(cxx::Stmt* tryStmt)
     }
 }
 
+// (row G187) the namespace-scope declarations a function body sees (3.4.1/1, /4, 3.4.2): those before its definition,
+// for a function defined in a class those up to the end of the outermost class (3.3.6/1, 3.4.1/8, /9); -1, all of
+// them, for an instantiation's member and a function template's specialisation (cl looks their names up where they
+// are instantiated) and for a body analysed after the declaration pass (a local class's member)
+int Sema::bodyLookupLimit(const Symbol* fn, Scope* enclosing) const
+{
+    if (fn->instantiatedFrom || fn->isDependentContext) return -1;
+    return lookupLimitAt(fn->defSeq, enclosing);
+}
+
+// the same for what was declared where seq symbols existed, in the scope enclosing (a default argument, an initialiser
+// of namespace scope or of a static member: their names are bound there, 8.3.6/5, 3.4.1/13, 9.4.2/2)
+int Sema::lookupLimitAt(int seq, Scope* enclosing) const
+{
+    if (seq < 0) return -1;
+    if (seq >= m_declSeqEnd) {
+        // analysed after the declaration pass: a local class's member (or its default argument) sees what the body
+        // the class is declared in sees
+        for (Scope* s = enclosing; s; s = s->parent) {
+            if (s->kind == Scope::Instantiation || s->kind == Scope::TemplateParams) return -1;
+            if (s->kind == Scope::Class && s->owner && s->owner->outerLimit >= 0) return s->owner->outerLimit;
+        }
+        return -1;
+    }
+    int limit = seq;
+    for (Scope* s = enclosing; s; s = s->parent) {
+        if (s->kind == Scope::Instantiation || s->kind == Scope::TemplateParams) return -1;
+        if (s->kind != Scope::Class || !s->owner) continue;
+        const Symbol* c = s->owner;
+        if (c->instantiatedFrom || c->isImplicitInstantiation || c->isDependentContext || c->specOrder > 0) return -1;
+        if (c->endSeq > limit) limit = c->endSeq;
+    }
+    return limit;
+}
+
 void Sema::analyzeFunctionBody(Symbol* fn, cxx::Decl* def, Scope* enclosing)
 {
     Scope* fs = m_prog.newScope(Scope::Function, enclosing, fn);
+    const int savedLimit = m_lookupLimit;
+    m_lookupLimit = bodyLookupLimit(fn, enclosing);
     fn->body = fs;
     for (size_t i = 0; i < fn->params.size(); ++i) {
         Symbol* p = fn->params[i];
@@ -3246,6 +3295,7 @@ void Sema::analyzeFunctionBody(Symbol* fn, cxx::Decl* def, Scope* enclosing)
     m_hasGoto = savedGoto;
     m_loopDepth = savedLoop; m_switchDepth = savedSwitch;
     m_currentFunction = savedFn; m_currentClass = savedClass;
+    m_lookupLimit = savedLimit;
     ++m_stats.functionsDefined;
 }
 
@@ -3262,8 +3312,28 @@ bool Sema::isLazyMember(const Symbol* fn) const
     return false;
 }
 
+bool Sema::parksBody(const Symbol* fn) const
+{
+    if (fn->kind != Symbol::Function || fn->isVirtual || fn->isExplicitInstantiation || fn->specOrder > 0) return false;   // (an explicit specialisation is the program's own)
+    if (fn->isConstructor || fn->isDestructor || fn->isConversion || fn->isImplicit) return false;
+    if (fn->instantiatedFrom && fn->instantiatedFrom->kind == Symbol::FunctionTemplate) return false;
+    if (fn->name == "operator=" || fn->name.compare(0, 12, "operator new") == 0 || fn->name.compare(0, 15, "operator delete") == 0) return false;
+    for (const Symbol* c = fn->ownerClass; c; c = (c->scope && c->scope->kind == Scope::Class) ? c->scope->owner : 0)
+        if (c->isImplicitInstantiation) return true;
+    return false;   // (a friend an instantiation defines has no owner class)
+}
+
 void Sema::noteUse(Symbol* used)
 {
+    if (used && used->kind == Symbol::Function) {
+        // (row G134) a member whose body waits is analysed now, after the body that uses it
+        used->bodyNeeded = true;
+        if (used->bodyParked) {
+            used->bodyParked = false;
+            std::map<Symbol*, PendingBody>::iterator p = m_parked.find(used);
+            if (p != m_parked.end()) { m_pending.push_back(p->second); m_parked.erase(p); }
+        }
+    }
     if (used && used->kind == Symbol::Function) { m_uses[m_currentFunction].insert(used); if (used->specOrder > 0 || used->instantiatedFrom || used->ownerClass) specializationUse(used); }
     else if (used && used->kind == Symbol::Variable && used->isMember && used->isStatic) specializationUse(used);
 }
@@ -3307,6 +3377,7 @@ void Sema::analyzeBodies()
     // instantiations may queue more bodies while others are analysed
     for (size_t i = 0; i < m_pending.size(); ++i) {
         PendingBody pb = m_pending[i];
+        m_lookupLimit = -1;
         // (nothing of an instantiation partial ordering made up is analysed: it is never used nor emitted; row G32)
         bool synthetic = inSyntheticClass(pb.fn);
         for (Scope* sc = pb.scope; sc && !synthetic; sc = sc->parent) synthetic = sc->owner && sc->owner->isSynthetic;
@@ -3319,6 +3390,11 @@ void Sema::analyzeBodies()
             // tentative: errors are held back until the member turns out to be used
             m_lazyMembers.insert(pb.fn);
             pb.fn->isLazyInstantiation = true;
+            // (row G134) an ordinary member nothing has used yet waits until something does (noteUse queues it again)
+            if (!pb.fn->bodyNeeded && parksBody(pb.fn)) {
+                if (m_parked.insert(std::make_pair(pb.fn, pb)).second) pb.fn->bodyParked = true;
+                continue;
+            }
             size_t mark = m_diags.size();
             analyzeFunctionBody(pb.fn, pb.def, pb.scope);
             bool failed = false;
@@ -3341,6 +3417,8 @@ void Sema::analyzeBodies()
         if (pb.def) for (size_t k = 0; k < pb.def->declarators.size(); ++k) if (pb.def->declarators[k].decl && pb.def->declarators[k].decl->semaSym == var && !pb.def->declarators[k].init.args.empty()) { idp = &pb.def->declarators[k]; args = idp->init.args; break; }
         Symbol* savedClass = m_currentClass;
         m_currentClass = var->ownerClass;
+        // (row G187) the names of a default argument or an initialiser written in the unit are those declared before it
+        if (!var->isDependentContext) m_lookupLimit = lookupLimitAt(pb.seq, var->isParam ? pb.scope : scope);
         if (idp && idp->init.kind == cxx::Initializer::Brace) {
             braceDeclInit(var, idp->init, scope);
             m_currentClass = savedClass;
@@ -3381,6 +3459,7 @@ void Sema::analyzeBodies()
         }
         if (var->type->isConst && var->init->semaConst && var->type->isIntegral()) { var->hasConstValue = true; var->constValue = exprConstantIn(var->init, var->type); }
     }
+    m_lookupLimit = -1;
     m_typeAccess = savedTypeAccess;
 }
 

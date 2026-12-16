@@ -73,8 +73,7 @@ WHAT IS LEFT
    by its qualified name (row G111), an explicit specialisation of a static data member before the generic
    definition (row G114).
    Found by the review of row G121: refused: a conversion function written operator const R() const (row G207).
-   Found by the probes and review of row G113: wrong code: a member function defined out of class after its class
-   template's instantiation is never instantiated for it (row G134), a partial specialisation that leaves out a
+   Found by the probes and review of row G113: wrong code: a partial specialisation that leaves out a
    template template parameter is never chosen (row G136), a nested class's static data member is initialised unused (row
    G140); refused: a definition's parameter named otherwise (row G133), the
    members of K<T[N]> (row G137), a definition named through a namespace or a class (row G139).
@@ -96,11 +95,10 @@ WHAT IS LEFT
    namespace-scope aggregate binds a copy of a prvalue's member that is never destroyed (row G180).
    Found by the review of row G128: wrong code: a conditional of a class lvalue and a derived class's lvalue is a
    copy (row G183); refused: a reference member bound through a conversion function template (row G184).
-   Found by the probes and review of row G170: wrong code: a function declared after a call takes part in the
-   call's overload resolution (row G187), an operator of an enumeration is not called for a value template
-   parameter of that type (row G189); refused: g(2) with g(E) beside g(long), ambiguous because an int converts to
-   an enumeration (row G186).
-   Found by the probes of the fixes lane wrong-code-7 wrote for rows G134 (not shipped: row G134's note), G138,
+   Found by the probes and review of row G170: wrong code: an operator of an enumeration is not called for a value
+   template parameter of that type (row G189); refused: g(2) with g(E) beside g(long), ambiguous because an int
+   converts to an enumeration (row G186).
+   Found by the probes of the fixes lane wrong-code-7 wrote for rows G134 (shipped by lane wrong-code-9), G138,
    G147, G121 and G124 (shipped by lane wrong-code-8): wrong code: a namespace-scope reference bound behind a comma to a
    member of a class prvalue does not keep the temporary (row G192); refused: a pointer to member declarator whose
    class is a template-id, int (C<int>::*pm)() (row G190).
@@ -113,14 +111,19 @@ WHAT IS LEFT
    pointer to function (row G201); refused: a conversion through a constructor E(...), a string literal for
    M(char*), a conditional of a class operand and a throw-expression (row G197).
    Found by the probes of row G134's review: refused: a class template with a member whose declared type is another
-   instantiation of the template, L2<A*> addr() const; (row G202; the fix written for row G134 runs out of memory
-   on it and is not shipped).
+   instantiation of the template, L2<A*> addr() const; (row G202; S148, with row G134's fix as before it).
    Found by the review of row G138: wrong code: an unused static data member of an instantiated class template is
    initialised and destroyed (row G203); not linked: the static data members of a member class template (row
    G204); another order than cl's, unspecified: a nested class's static member among a unit's template static
    members (row G205).
    Found by the review of row G124: different from cl: a reference bound to a cast to a reference of a class
    prvalue, const S& r = (const S&)S(10);, does not keep the prvalue (row G209).
+   Found by the probes and review of row G134: wrong code: a namespace-scope object whose class has a destructor and
+   no constructor is never destroyed (row G212); an ill-formed program that does not stop: a body that uses a deeper
+   instantiation of its own template without end (row G211); refused: a pointer to member template parameter whose
+   class is a template parameter (row G213), a member of a member class template defined out of class (row G214).
+   Found by the review of row G187: wrong code: the body of an explicit specialisation sees the namespace-scope
+   declarations written after it (row G215).
    Found by the review of row G32's stage 0: wrong code: a global-qualified name or a pointer to member in a
    pattern's value position (row G154), a class instantiated incomplete stays so when its partial specialisation is
    defined later (row G155).
@@ -674,6 +677,21 @@ FIXED SINCE THE PREVIOUS VERSION OF THIS FILE (2026-10-23)
   destroyed object. The search for the bound temporary looks through a built-in comma now. Every line is cl's
   (sample-front/comma-ref-temp.cpp, test 17, in the three exception models); cl copies a class prvalue on the right
   of a comma (WHAT IS LEFT, 3). The row its review found is under WHAT IS LEFT, 1.
+- G134 (2026-12-15): a member function of a class template defined out of class after the template was instantiated
+  is declared for the instantiations made before it (P1<char> early; before template <class A> int P1<A>::m() const
+  did not link). With it two old defects are mended that made the compiler run out of memory: every member body of
+  every instantiation was analysed, so a body naming L2<L2<A> > instantiated without end, and the member definitions
+  declared with an instantiation were outside the instantiation depth. An ordinary member function of an
+  instantiation is analysed when it is used (14.7.1/1, /9). Every line is cl's (sample-front/member-after-inst.cpp,
+  test 17, in the three exception models). The rows its probes and review found are under WHAT IS LEFT, 1.
+- G187 (2026-12-15): a name used in a function body is looked up where it is used (3.4.1/1, /4): a function, an
+  operator or a namespace member declared after the body takes no part in the call's overload resolution (int
+  f(long); int early() { return f(1); } int f(int); called f(int)). Argument-dependent lookup alike. A member function
+  defined in its class sees the namespace up to the class's end, a local class's member what its function sees;
+  default arguments and namespace-scope initialisers are bound where they are written; using-directives and
+  using-declarations count from where they are written, a friend defined in its class from the namespace's
+  declaration of it. A template's instantiation sees what is declared before the point of instantiation, as before
+  and as cl. Every line is cl's (sample-front/lookup-order.cpp, test 17, in the three exception models).
 - G46 (2026-11-26): a covariant override whose result moves has a slot of its own beside the one with the return
   thunk; a class that overrides it again took the first slot only (B's own slot kept B::g: a call through B*
   reached it, and a pure virtual one left the class abstract, S151). It takes every slot that holds the function

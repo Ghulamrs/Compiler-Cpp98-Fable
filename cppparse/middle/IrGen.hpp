@@ -390,6 +390,7 @@ private:
     std::set<sema::Symbol*>   m_done;
     std::vector<sema::Symbol*> m_queue;
     std::vector<sema::Symbol*> m_failedUsed;
+    std::vector<sema::Symbol*> m_parkedUsed;       // members whose bodies sema never analysed, needed (row G134)
     std::vector<std::string>   m_notes;
     int                        m_generated;
     std::vector<sema::Symbol*> m_dynamicGlobals;   // globals built by the module's initialiser, in declaration order

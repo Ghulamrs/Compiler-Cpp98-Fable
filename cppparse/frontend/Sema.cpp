@@ -328,9 +328,9 @@ Symbol::Symbol()
       isVirtual(false), isPureVirtual(false), isStatic(false), isExtern(false), isInline(false), isExplicit(false), isConstructor(false),
       isDestructor(false), isConversion(false), isOperator(false), isFriendDecl(false), hasBody(false), isExternC(false),
       definition(0), declAst(0), body(0), vtableSlot(-1), thisAdjust(0), vfptrOffset(0), vfptrVbase(0), overrides(0), ownerClass(0), offset(0), index(0), isMember(false), isParam(false), declaredArray(false),
-      isLocal(false), isMutable(false), init(0), initCtor(0), hasConstValue(false), constValue(0), declAlign(0), isThread(false), bitWidth(-1), bitOffset(0), declSeq(0), defSeq(-1),
+      isLocal(false), isMutable(false), init(0), initCtor(0), hasConstValue(false), constValue(0), declAlign(0), isThread(false), bitWidth(-1), bitOffset(0), declSeq(0), defSeq(-1), endSeq(-1), visibleSeq(-1), outerLimit(-1), fromInstantiation(false),
       anonHost(0), anonOf(0), templateAst(0), instantiatedFrom(0), memberArg(0),
-      isDependentContext(false), isImplicitInstantiation(false), isLazyInstantiation(false), instantiationFailed(false), isExplicitInstantiation(false), instantiationUsed(false), specOrder(0), isSynthetic(false), isImplicit(false), requiredParams(0), hasUserCtor(false), hasCopyCtor(false), hasDtor(false),
+      isDependentContext(false), isImplicitInstantiation(false), isLazyInstantiation(false), instantiationFailed(false), isExplicitInstantiation(false), bodyNeeded(false), bodyParked(false), instantiationUsed(false), specOrder(0), isSynthetic(false), isImplicit(false), requiredParams(0), hasUserCtor(false), hasCopyCtor(false), hasDtor(false),
       hasCopyAssign(false), hasDefaultCtor(false), memberPointerUnspecified(false), defOrder(0), friendsUnknown(false), nonPublicBases(false), isUsed(false), isNoreturn(false), isReplaceable(false) {}
 
 // a function with its parameter types, "t4(int)", "Box::get() const": what a local class is qualified by
@@ -403,7 +403,7 @@ Scope* Program::newScope(Scope::Kind k, Scope* parent, Symbol* owner)
 
 Sema::Sema(TypeTable& types, Program& program)
     : m_types(types), m_prog(program), m_currentFunction(0), m_currentClass(0), m_qualifierTrace(0), m_typeAccess(false), m_delayTypeAccess(false), m_loopDepth(0), m_switchDepth(0), m_depth(0),
-      m_classOrder(0), m_varOrder(0), m_linkageExtern(false), m_bodyOrder(-1), m_initSeq(-1), m_declSeqEnd(0x7FFFFFFF), m_specOrder(0), m_bodySpecOrder(0x7FFFFFFF), m_definingDepth(0), m_hasGoto(false), m_strictDeduce(false), m_argDeduce(false), m_patternDeduce(false), m_noConversionTemplates(false), m_instantiationDepth(0), m_syntheticCount(0), m_instantiationOverflow(false), m_externalArena(0) {}
+      m_classOrder(0), m_varOrder(0), m_linkageExtern(false), m_bodyOrder(-1), m_initSeq(-1), m_declSeqEnd(0x7FFFFFFF), m_lookupLimit(-1), m_specOrder(0), m_bodySpecOrder(0x7FFFFFFF), m_definingDepth(0), m_hasGoto(false), m_strictDeduce(false), m_argDeduce(false), m_patternDeduce(false), m_noConversionTemplates(false), m_instantiationDepth(0), m_syntheticCount(0), m_instantiationOverflow(false), m_lateMemberDefinition(false), m_externalArena(0) {}
 
 void Sema::queueBody(PendingBody pb)
 {
@@ -414,6 +414,7 @@ void Sema::queueBody(PendingBody pb)
     bool made = m_bodyOrder >= 0 || !m_instantiating.empty() || (pb.fn && pb.fn->instantiatedFrom);
     for (const Symbol* c = pb.fn ? pb.fn->ownerClass : 0; c && !made; c = (c->scope && c->scope->kind == Scope::Class) ? c->scope->owner : 0) if (c->instantiatedFrom) made = true;
     pb.specOrder = made ? 0x7FFFFFFF : m_specOrder;
+    pb.seq = made ? -1 : static_cast<int>(m_prog.symbols.size());
     m_pending.push_back(pb);
 }
 
@@ -673,10 +674,26 @@ bool Sema::lookupInScope(Scope* s, const std::string& name, bool typesOnly, std:
         const std::vector<Symbol*>* v = s->find(name);
         // a function declared only as a friend inside a class is not found by ordinary lookup (7.3.1.2/3), only by
         // argument-dependent lookup, until the namespace declares it
-        if (v) for (size_t i = 0; i < v->size(); ++i) if (!(*v)[i]->isFriendDecl && (!typesOnly || (*v)[i]->isType() || (*v)[i]->kind == Symbol::ClassTemplate)) { out.push_back((*v)[i]); found = true; }
+        // (row G187) nor, from a function body, one the namespace declares after the body's place in the unit
+        const bool ordered = s->isNamespaceLike() && m_lookupLimit >= 0;
+        // (a friend the namespace declares after the body, and a using-declaration after it, alike)
+        for (size_t i = 0; v && i < v->size(); ++i) {
+            Symbol* c = (*v)[i];
+            if (c->isFriendDecl || (typesOnly && !c->isType() && c->kind != Symbol::ClassTemplate)) continue;
+            if (ordered) {
+                if (laterThanUse(c) || (c->visibleSeq >= 0 && laterPlace(c->visibleSeq))) continue;
+                std::map<const Symbol*, int>::const_iterator ud = s->usingDeclSeq.find(c);
+                if (ud != s->usingDeclSeq.end() && laterPlace(ud->second)) continue;
+            }
+            out.push_back(c); found = true;
+        }
     }
-    // namespaces nominated by using-directives in this scope
-    for (size_t u = 0; u < s->usingDirectives.size(); ++u) if (lookupInScope(s->usingDirectives[u], name, typesOnly, out, seen)) found = true;
+    // namespaces nominated by using-directives in this scope ((row G187) from a function body, those before it)
+    const bool orderedDirectives = s->isNamespaceLike() && m_lookupLimit >= 0;
+    for (size_t u = 0; u < s->usingDirectives.size(); ++u) {
+        if (orderedDirectives && u < s->usingDirectiveSeq.size() && laterPlace(s->usingDirectiveSeq[u])) continue;
+        if (lookupInScope(s->usingDirectives[u], name, typesOnly, out, seen)) found = true;
+    }
     return found;
 }
 
@@ -713,6 +730,7 @@ void Sema::adlCandidates(const std::string& name, const std::vector<cxx::Expr*>&
         for (size_t k = 0; k < v->size(); ++k) {
             Symbol* f = (*v)[k];
             if (f->kind != Symbol::Function && f->kind != Symbol::FunctionTemplate) continue;
+            if (laterThanUse(f)) continue;   // (row G187) declared after the function body the call is in
             if (std::find(cands.begin(), cands.end(), f) == cands.end()) cands.push_back(f);
         }
     }
@@ -1159,7 +1177,7 @@ void Sema::declare(cxx::Decl* d, Scope* in, cxx::Access access)
             ns = m_prog.newSymbol(Symbol::Namespace, d->name.empty() ? std::string("(anonymous)") : d->name, in);
             ns->loc = d->loc;
             ns->members = m_prog.newScope(Scope::Namespace, in, ns);
-            if (d->name.empty()) { ns->name = ""; in->usingDirectives.push_back(ns->members); }
+            if (d->name.empty()) { ns->name = ""; in->usingDirectives.push_back(ns->members); in->usingDirectiveSeq.resize(in->usingDirectives.size() - 1, -1); in->usingDirectiveSeq.push_back(static_cast<int>(m_prog.symbols.size())); }
         }
         d->semaSym = ns;
         declareAll(d->decls, ns->members, cxx::AccessPublic);
@@ -1176,6 +1194,7 @@ void Sema::declare(cxx::Decl* d, Scope* in, cxx::Access access)
         Symbol* target = resolveName(d->target, in, false, 0);
         if (!target || target->kind != Symbol::Namespace) { if (!m_reportedUnknown.count(d->target.text())) { m_reportedUnknown.insert(d->target.text()); error(d->loc, "S115", "unknown namespace '" + d->target.text() + "'"); } break; }
         in->usingDirectives.push_back(target->members);
+        if (in->isNamespaceLike()) { in->usingDirectiveSeq.resize(in->usingDirectives.size() - 1, -1); in->usingDirectiveSeq.push_back(static_cast<int>(m_prog.symbols.size())); }
         break;
     }
     case cxx::Decl::UsingDecl: {
@@ -1202,7 +1221,10 @@ void Sema::declare(cxx::Decl* d, Scope* in, cxx::Access access)
             const std::vector<Symbol*>* own = in->kind == Scope::Class && in->owner && all[i]->kind == Symbol::Function && !declaredVolatile(all[i]) ? in->find(all[i]->name) : 0;
             for (size_t k = 0; own && k < own->size() && !hidden; ++k)
                 if ((*own)[k]->kind == Symbol::Function && (*own)[k]->ownerClass == in->owner && sameSignature((*own)[k]->type, all[i]->type) && !declaredVolatile((*own)[k])) hidden = true;
-            if (!hidden) in->add(all[i]);
+            if (!hidden) {
+                in->add(all[i]);
+                if (in->isNamespaceLike()) in->usingDeclSeq.insert(std::make_pair(static_cast<const Symbol*>(all[i]), static_cast<int>(m_prog.symbols.size())));
+            }
         }
         // in a class: the members of base classes named get the access of this declaration as members of the class (7.3.3, 11.3)
         if (in->kind == Scope::Class && in->owner) for (size_t i = 0; i < all.size(); ++i) { in->owner->usingMembers.push_back(all[i]); in->owner->usingAccess.push_back(access); }
@@ -1241,6 +1263,9 @@ void Sema::declare(cxx::Decl* d, Scope* in, cxx::Access access)
         else if (delay) m_delayedAccess.erase(m_delayedAccess.begin() + static_cast<std::ptrdiff_t>(accessMark), m_delayedAccess.end());   // reported already
         if (!fn) break;
         d->semaSym = fn;
+        // (a class template's member definition declared for an instantiation made before it, whose member was
+        // explicitly specialised in between: the specialisation stays, 14.7.3; row G134)
+        if (fn->hasBody && fn->definition != d && fn->specOrder > 0 && m_lateMemberDefinition) break;
         if (fn->hasBody && fn->definition != d) { error(d->loc, "S110", "redefinition of '" + fn->qualifiedName() + "'"); break; }
         fn->hasBody = true; fn->definition = d; fn->isInline = fn->isInline || d->spec.isInline;
         // (a member of a class template's instantiation is defined where it is used: no place in the unit)
@@ -1398,6 +1423,8 @@ Symbol* Sema::declareClass(cxx::ClassDecl* c, Scope* in, cxx::Access access, Sym
     m_delayTypeAccess = savedDelay;
     m_currentClass = savedClass;
     completeClass(cls);
+    cls->endSeq = static_cast<int>(m_prog.symbols.size());   // (row G187: what its member functions' bodies see)
+    if (m_currentFunction && m_lookupLimit >= 0 && cls->outerLimit < 0) cls->outerLimit = m_lookupLimit;   // a local class
     --m_definingDepth;
     if (outermost && m_bodyOrder < 0) for (size_t k = firstPending; k < m_pending.size(); ++k) m_pending[k].order = m_classOrder;
     return cls;
@@ -1684,7 +1711,9 @@ Symbol* Sema::declareFunction(cxx::Decl* d, cxx::Declarator* dcl, const cxx::Dec
                 if (spec.isFriend && in->kind == Scope::Class && in->owner) in->owner->friends.push_back(e);
                 if (spec.noreturn) e->isNoreturn = true;
                 if (spec.replaceable && !owner) e->isReplaceable = true;
-                if (!friendInClass && !spec.isFriend) e->isFriendDecl = false;   // the namespace declares it: visible to ordinary lookup now
+                // the namespace declares it: visible to ordinary lookup now; (row G187) a friend defined in its class from here only, as
+                // cl (a friend declaration without a body cl lets ordinary lookup find from the class on)
+                if (!friendInClass && !spec.isFriend && e->isFriendDecl) { if (e->hasBody) e->visibleSeq = static_cast<int>(m_prog.symbols.size()); e->isFriendDecl = false; }
                 // an out-of-line definition supplies the parameter names
                 if (!params.empty() && e->params.size() == params.size()) for (size_t k = 0; k < params.size(); ++k) if (e->params[k]->name.empty()) e->params[k]->name = params[k]->name;
                 if (!params.empty()) {
@@ -2155,7 +2184,21 @@ void Sema::declareTemplate(cxx::Decl* d, Scope* in, cxx::Access access)
             std::vector<Symbol*> out;
             cxx::QualifiedName q = dcl->name; q.parts.pop_back();
             if (q.parts.size() == 1 || (q.parts.size() > 1 && q.parts[0].hasTemplateArgs)) { lookupUnqualified(q.parts[0].ident, in, false, &out); for (size_t i = 0; i < out.size() && !ct; ++i) if (out[i]->kind == Symbol::ClassTemplate) ct = out[i]; }
-            if (ct) { Symbol* mt = m_prog.newSymbol(Symbol::FunctionTemplate, name, tscope); mt->templateAst = d; mt->templateParams = tparams; mt->declAst = inner; mt->isDependentContext = true; mt->ownerClass = ct; ct->partialSpecs.push_back(mt); tscope->owner = mt; d->semaSym = mt; return; }
+            if (ct) {
+                Symbol* mt = m_prog.newSymbol(Symbol::FunctionTemplate, name, tscope); mt->templateAst = d; mt->templateParams = tparams; mt->declAst = inner; mt->isDependentContext = true; mt->ownerClass = ct; ct->partialSpecs.push_back(mt); tscope->owner = mt; d->semaSym = mt;
+                // the instantiations made before this definition get it now, as a static data member's (14.7.1; row
+                // G134: `P1<char> early;` before `template <class A> int P1<A>::m() const { ... }` left P1<char>::m
+                // undefined, LNK2019). Those made up to here: one made while the definition is declared (a member
+                // whose type names another instantiation) takes it as it is made. The bodies are analysed once used
+                std::vector<Symbol*> before;
+                for (std::map<std::string, Symbol*>::iterator it = ct->instantiations.begin(); it != ct->instantiations.end(); ++it)
+                    if (it->second->isImplicitInstantiation && !it->second->isSynthetic) before.push_back(it->second);
+                const bool savedLate = m_lateMemberDefinition;
+                m_lateMemberDefinition = true;
+                for (size_t k = 0; k < before.size(); ++k) declareTemplateMemberDefinition(ct, before[k], mt);
+                m_lateMemberDefinition = savedLate;
+                return;
+            }
             Scope* qs = scopeForQualifier(dcl->name, in);
             if (qs) target = qs;
         }
@@ -2283,6 +2326,10 @@ void Sema::declareTemplateMemberDefinition(Symbol* tmpl, Symbol* cls, Symbol* mt
 {
     cxx::Decl* def = mt->declAst;
     if (!def || !cls->members) return;
+    const int savedLimit = m_lookupLimit;   // (row G187, as instantiateClassFor)
+    m_lookupLimit = -1;
+    const bool outerInstantiation = m_instantiating.empty();
+    const size_t firstSymbol = m_prog.symbols.size();
     m_instantiating.push_back(cls);   // what the definition needs is needed once cls is used (specializationUse)
     Scope* iscope = cls->scope;
     Scope* mscope = m_prog.newScope(Scope::Instantiation, iscope, cls);
@@ -2318,7 +2365,7 @@ void Sema::declareTemplateMemberDefinition(Symbol* tmpl, Symbol* cls, Symbol* mt
         b->type = m_types.error();
     }
     Symbol* inj2 = m_prog.newSymbol(Symbol::Typedef, tmpl->name, mscope); inj2->type = cls->type;
-    if (partials && !memberDefinitionFits(tmpl, cls, def, mscope)) { m_instantiating.pop_back(); return; }
+    if (partials && !memberDefinitionFits(tmpl, cls, def, mscope)) { m_instantiating.pop_back(); m_lookupLimit = savedLimit; return; }
     if (def->kind == cxx::Decl::Function && def->declarator) {
         cxx::Decl* copy = cxx::cloneDecl(def, nodeArena());
         cxx::Declarator* dcopy = copy->declarator;
@@ -2345,6 +2392,14 @@ void Sema::declareTemplateMemberDefinition(Symbol* tmpl, Symbol* cls, Symbol* mt
         declare(copy, mscope, cxx::AccessPublic);
     }
     m_instantiating.pop_back();
+    if (outerInstantiation) markInstantiated(firstSymbol);
+    m_lookupLimit = savedLimit;
+}
+
+// (row G187) the symbols from firstSymbol on were made by an instantiation: lookup from a function body sees them
+void Sema::markInstantiated(size_t firstSymbol)
+{
+    for (size_t k = firstSymbol; k < m_prog.symbols.size(); ++k) m_prog.symbols[k]->fromInstantiation = true;
 }
 
 namespace {
@@ -3674,19 +3729,31 @@ const Type* Sema::instantiateClassFor(Symbol* tmpl, const std::vector<const Type
     Symbol* inj = m_prog.newSymbol(Symbol::Typedef, tmpl->name, iscope); inj->type = cls->type;
     cxx::ClassDecl* ast = cxx::cloneClassDecl(chosen->classAst, nodeArena());   // annotations belong to this instantiation
     Symbol* savedClass = m_currentClass;
+    // (row G187) the instantiation's declarations see the whole unit, as before, whatever body it is made from; what it
+    // declares in a namespace (a friend) is seen wherever the instantiation is
+    const int savedLimit = m_lookupLimit;
+    m_lookupLimit = -1;
+    const bool outerInstantiation = m_instantiating.empty();
+    const size_t firstSymbol = m_prog.symbols.size();
     ++m_instantiationDepth;
     m_instantiating.push_back(cls);
     declareClass(ast, iscope, cxx::AccessPublic, cls);
     --m_instantiationDepth;
     cls->name = tmpl->name + key;
     m_currentClass = savedClass;
-    // members defined out of line ("template <class T> void Stack<T>::push(...)", "template <class T> int Stack<T>::n = 0;")
+    // members defined out of line ("template <class T> void Stack<T>::push(...)", "template <class T> int Stack<T>::n = 0;"),
+    // one level deeper as the class's own members are (row G134: `template <class A> L2<A*> L2<A>::addr() const` made
+    // L2<A*> past the limit's last instantiation, whose definition made the next, without end)
+    ++m_instantiationDepth;
     for (size_t p = 0; p < tmpl->partialSpecs.size(); ++p) {
         Symbol* mt = tmpl->partialSpecs[p];
         if ((mt->kind != Symbol::FunctionTemplate && mt->kind != Symbol::Variable && mt->kind != Symbol::ClassTemplate) || !mt->declAst || mt->classAst) continue;
         declareTemplateMemberDefinition(tmpl, cls, mt);
     }
+    --m_instantiationDepth;
     m_instantiating.pop_back();
+    if (outerInstantiation) markInstantiated(firstSymbol);
+    m_lookupLimit = savedLimit;
     return cls->type;
 }
 

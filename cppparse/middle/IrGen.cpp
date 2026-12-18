@@ -102,7 +102,7 @@ static Symbol* namedLocal(cxx::Expr* e);
 
 IrGen::IrGen(sema::Program& program, sema::TypeTable& semaTypes)
     : m_prog(program), m_semaTypes(semaTypes), m_types(m_emptyCb), m_outList(0), m_generated(0), m_out(0), m_fn(0), m_block(0), m_sretSlot(-1), m_retReg(0), m_nrvoEnabled(false), m_cv(0), m_nrvo(0), m_scopeSerial(0), m_debugScope(0), m_tryCount(0),
-      m_initSymbol(0), m_exitThunksDone(0), m_returnClonesDone(0), m_x86(0), m_msvcNames(false), m_clEh(false), m_deletingDone(0), m_vtablesDone(0), m_ctorFlag(1), m_vbFlagSlot(-1),m_staticCount(0), m_guardCount(0), m_placed(0), m_inPad(0), m_unwindId(-1), m_bodyBlock(-1), m_tableEh(false), m_deferRegions(0),
+      m_initSymbol(0), m_comdatInitsDone(0), m_aggregateRefs(0), m_exitThunksDone(0), m_returnClonesDone(0), m_x86(0), m_msvcNames(false), m_clEh(false), m_deletingDone(0), m_vtablesDone(0), m_ctorFlag(1), m_vbFlagSlot(-1),m_staticCount(0), m_guardCount(0), m_placed(0), m_inPad(0), m_unwindId(-1), m_bodyBlock(-1), m_tableEh(false), m_deferRegions(0),
       m_functionTryDef(0), m_rawTemp(-1), m_rawFunction(0), m_rawBlock(-1), m_rawEnd(0), m_raw(0), m_thisSlot(0)
 {
     m_dataOwner = 0;
@@ -119,6 +119,18 @@ void IrGen::refuseIntrinsicAddress(const Symbol* fn, int line)
     d.loc.line = line;
     if (m_fn) d.loc.file = m_fn->loc.file;
     d.message = TargetIntrinsics::addressMessage(fn->name);
+    m_refusals.push_back(d);
+}
+
+// a function the analysis left unresolved without an error: an error of the unit, never a name no object defines (the
+// linker refused `example` and `tfn`, undecorated, for a call with an argument `tfn<char>`)
+void IrGen::refuseUnresolved(const std::string& what, int line)
+{
+    sema::Diag d;
+    d.code = "S128";
+    if (m_fn) d.loc = m_fn->loc;
+    d.loc.line = line;
+    d.message = what;
     m_refusals.push_back(d);
 }
 
@@ -1733,6 +1745,7 @@ IrGen::LValue IrGen::lvalue(cxx::Expr* e)
             bitField(lv, s);
             return lv;
         }
+        nameStatic(s);
         if (s->isThread) {
             // a thread-local: its address in this thread (addrtls, docs/design-selfhost.md 4.1), then memory through it
             IrInst ta = make(IrInst::AddrTls, m_semaTypes.pointer(lv.type), line);
@@ -1759,7 +1772,7 @@ IrGen::LValue IrGen::lvalue(cxx::Expr* e)
             return lv;
         }
         if (!s || s->kind != Symbol::Variable) break;
-        if (s->isStatic) { staticMemberObject(e); lv.kind = LValue::Global; lv.global = s->qualifiedName(); return lv; }
+        if (s->isStatic) { staticMemberObject(e); nameStatic(s); lv.kind = LValue::Global; lv.global = s->qualifiedName(); return lv; }
         cxx::Expr* obj = e->kids[0];
         const sema::Type* objT = m_semaTypes.unref(exprType(obj));
         int base;
@@ -1859,6 +1872,16 @@ IrGen::LValue IrGen::lvalue(cxx::Expr* e)
             lv.addr = addressOf(tl, line);
             return lv;
         }
+        if (!e->kids.empty() && e->semaLvalue && (bitFieldValue(e->kids[0]) || convertedRefCast(e))) {
+            // a cast to a reference to const of a bit-field, or of an arithmetic value of another type: a temporary of
+            // the value (5.2.9/2, 8.5.3/5, row G125)
+            const sema::Type* cu = m_semaTypes.unqualified(lv.type);
+            const int slot = newLocal("tmp.cast", cu, true);
+            LValue tl; tl.kind = LValue::Local; tl.local = slot; tl.type = cu;
+            store(tl, convert(value(e->kids[0]), exprType(e->kids[0]), cu, line), cu, line);
+            lv.kind = LValue::Mem; lv.addr = addressOf(tl, line);
+            return lv;
+        }
         if (!e->kids.empty() && e->semaLvalue) { LValue inner = lvalue(e->kids[0]); if (inner.kind != LValue::None) { lv.kind = LValue::Mem; lv.addr = convert(addressOf(inner, line), m_semaTypes.pointer(inner.type), m_semaTypes.pointer(lv.type), line); } return lv; }
         break;
     case cxx::Expr::Call: case cxx::Expr::FunctionalCast: case cxx::Expr::Binary: case cxx::Expr::PostIncDec:
@@ -1902,6 +1925,32 @@ IrGen::LValue IrGen::lvalue(cxx::Expr* e)
         break;
     }
     return lv;
+}
+
+// whether the lvalue e is a bit-field, or a conditional one of whose operands is: no reference is bound to one, a
+// reference to const is bound to a temporary of its value (8.5.3/5, row G125: to the storage unit it lies in)
+bool IrGen::bitFieldValue(const cxx::Expr* e) const
+{
+    if (!e) return false;
+    switch (e->kind) {
+    case cxx::Expr::Paren: return e->kids.size() == 1 && bitFieldValue(e->kids[0]);
+    case cxx::Expr::Comma: return !e->semaSym && e->kids.size() == 2 && bitFieldValue(e->kids[1]);
+    case cxx::Expr::Cond: return e->semaLvalue && e->kids.size() == 3 && (bitFieldValue(e->kids[1]) || bitFieldValue(e->kids[2]));
+    case cxx::Expr::Assign: return !e->semaSym && !e->kids.empty() && bitFieldValue(e->kids[0]);
+    case cxx::Expr::Unary: return !e->semaSym && (e->text == "++" || e->text == "--") && !e->kids.empty() && bitFieldValue(e->kids[0]);
+    case cxx::Expr::Name: case cxx::Expr::Member: return e->semaSym && e->semaSym->kind == Symbol::Variable && e->semaSym->bitWidth > 0;
+    default: return false;
+    }
+}
+
+// a static_cast, or a C-style cast that is one, of an arithmetic value to a reference to const of another arithmetic
+// type: bound to a temporary of the converted value (not `(long&)i`, which refers to i's bytes)
+bool IrGen::convertedRefCast(cxx::Expr* e) const
+{
+    if ((e->kind != cxx::Expr::Cast && !(e->kind == cxx::Expr::NamedCast && e->text == "static_cast")) || e->kids.size() != 1 || e->semaSym || !isReference(exprType(e))) return false;
+    const sema::Type* target = m_semaTypes.unref(exprType(e));
+    const sema::Type* source = m_semaTypes.unref(exprType(e->kids[0]));
+    return target->isConst && !target->isVolatile && target->isArithmetic() && source->isArithmetic() && m_semaTypes.unqualified(target) != m_semaTypes.unqualified(source);
 }
 
 // c ? a : b through a temporary: the chosen operand's address when byAddr (class objects, lvalue
@@ -2037,7 +2086,7 @@ int IrGen::argument(cxx::Expr* a, const sema::Type* pt, int line)
         // a scalar reference bound to a value of another type too (8.5.3/5: const double& from an int lvalue is a
         // converted temporary, not the int's bytes); arrays and functions bind to references of their own type
         bool converted = isClassType(target) ? (at->kind != sema::Type::Class || (at != tu && !(at->decl && tu->decl && isBaseOf(at->decl, tu->decl))))
-                                             : (at != tu && !(at->kind == sema::Type::Array && tu->kind == sema::Type::Array) && !(at->kind == sema::Type::Function && tu->kind == sema::Type::Function));
+                                             : ((at != tu && !(at->kind == sema::Type::Array && tu->kind == sema::Type::Array) && !(at->kind == sema::Type::Function && tu->kind == sema::Type::Function)) || bitFieldValue(a));
         LValue al;
         // a class prvalue built by a constructor is evaluated once, below (V& bound to D())
         const bool built = isClassType(exprType(a)) && !a->semaLvalue && a->semaSym && a->semaSym->kind == Symbol::Function && a->semaSym->isConstructor;
@@ -2340,6 +2389,7 @@ Symbol* IrGen::findSpecial(Symbol* cls, char which) const
         if (which == 'd') { if (f->isConstructor && f->requiredParams == 0) return f; continue; }
         if (f->params.empty() || f->requiredParams > 1) continue;
         const sema::Type* p0 = f->params[0]->type;
+        if (which == 'a' && !f->isConstructor && !isReference(p0) && m_semaTypes.unqualified(p0) == cls->type) return f;   // operator=(X) (12.8/9, row G119)
         if (!isReference(p0) || m_semaTypes.unqualified(p0->inner) != cls->type) continue;
         if (which == 'c' && f->isConstructor) return f;
         if (which == 'a' && !f->isConstructor) return f;
@@ -2465,7 +2515,8 @@ bool IrGen::needsDefaultCtor(const sema::Type* t, int depth) const
     return false;
 }
 
-void IrGen::callSpecial(Symbol* fn, int thisPtr, int argPtr, int line)
+// srcType: the type of the object at argPtr, which chooses the copy constructor of a by-value parameter
+void IrGen::callSpecial(Symbol* fn, int thisPtr, int argPtr, int line, const sema::Type* srcType)
 {
     need(fn);
     const int vbFlag = m_ctorFlag;   // taken before the default arguments, whose own constructions pass 1
@@ -2484,6 +2535,29 @@ void IrGen::callSpecial(Symbol* fn, int thisPtr, int argPtr, int line)
             const sema::Type* at = fn->type->params[p - 1];
             defaults[p - 2] = IrOperand::temp(argument(a, at, line), oldType(argOperandType(at, a)));
         }
+    }
+    const sema::Type* p0 = argPtr >= 0 && fn->type && fn->type->kind == sema::Type::Function && !fn->type->params.empty() ? fn->type->params[0] : 0;
+    const bool byValue = p0 && !isReference(p0) && isClassType(p0);
+    const bool classResult = !isReference(rt) && (isClassType(rt) || mpKind(rt) == 3);
+    if (byValue || classResult) {
+        // a member's copy assignment operator that takes its source by value (row G119: the copy is the callee's, which
+        // destroys it, as a call's argument) or returns a class by value (row G173: the result gets a temporary of the
+        // full-expression, destroyed after the call): called as a call written in the source
+        std::vector<IrOperand> ops;
+        if (byValue) {
+            const sema::Type* cu = m_semaTypes.unqualified(p0);
+            const int slot = newLocal("tmp.arg", cu, true);
+            LValue tl; tl.kind = LValue::Local; tl.local = slot; tl.type = cu;
+            const int source = argPtr;
+            argPtr = addressOf(tl, line);
+            copyConstruct(cu, argPtr, source, line, srcType);
+            const sema::Type* it = regParamType(cu);
+            if (it) { LValue m; m.kind = LValue::Mem; m.addr = argPtr; m.type = it; argPtr = load(m, it, line); }   // its bytes in a register
+            ops.push_back(IrOperand::temp(argPtr, oldType(it ? it : m_semaTypes.pointer(cu))));
+        } else if (argPtr >= 0) ops.push_back(IrOperand::temp(argPtr, oldType(pt)));
+        for (size_t d = 0; d < defaults.size(); ++d) ops.push_back(defaults[d]);
+        emitCall(fn, thisPtr, -1, ops, false, vbFlag, line);
+        return;
     }
     IrInst in = make(IrInst::Call, isReference(rt) ? m_semaTypes.pointer(rt->inner) : rt, line);
     in.sub = irName(fn);
@@ -2547,6 +2621,12 @@ Symbol* IrGen::findCopySpecial(Symbol* cls, const sema::Type* srcType, bool assi
         Symbol* f = (*v)[i];
         if (f->kind != Symbol::Function || f->isConstructor == assign || f->params.empty() || f->requiredParams > 1) continue;
         const sema::Type* p0 = f->params[0]->type;
+        if (assign && !isReference(p0) && m_semaTypes.unqualified(p0) == cls->type) {
+            // operator=(X) takes a source of any cv its copy constructor copies: where no reference parameter binds it
+            // (row G119: `BM& operator=(BM&); BM& operator=(BM);` assign from a const object by the second)
+            if (!best) { best = f; bestRank = 4; }
+            continue;
+        }
         if (!isReference(p0) || m_semaTypes.unqualified(p0->inner) != cls->type) continue;
         const bool pc = p0->inner->isConst, pv = p0->inner->isVolatile;
         if ((st->isConst && !pc) || (st->isVolatile && !pv)) continue;
@@ -2588,12 +2668,44 @@ bool IrGen::constCopyable(Symbol* cls, int depth, bool assign) const
     return true;
 }
 
+// 15.2/2: a subobject (of type t, at addr) that is built while the rest of its object is not: destroyed when building
+// the rest throws, as a constructor's bases and members are (constructorInit). Returns the cleanup's index
+int IrGen::registerPart(const std::string& name, const sema::Type* t, int addr, int line)
+{
+    const sema::Type* u = m_semaTypes.unqualified(t);
+    const int part = newLocal("part." + name, m_semaTypes.pointer(u), false);
+    LValue pl; pl.kind = LValue::Local; pl.local = part; pl.type = m_semaTypes.pointer(u);
+    store(pl, addr, pl.type, line);
+    return registerCleanup(part, u, true, 2, line);
+}
+
+// the elements of an array at addr that are built one by one: one cleanup of the elements [0, index), index a local the
+// caller counts them in (elementsBuilt), as forEachElement's
+int IrGen::registerElements(const sema::Type* elem, int addr, int& index, int line)
+{
+    const sema::Type* lng = m_semaTypes.basic(sema::Type::LongLong);
+    index = newLocal("tmp.idx", lng, true);
+    elementsBuilt(index, 0, line);
+    const int k = registerPart("elems", elem, addr, line);
+    m_flagged[static_cast<size_t>(k)].restIndex = index;
+    return k;
+}
+
+void IrGen::elementsBuilt(int index, long n, int line)
+{
+    const sema::Type* lng = m_semaTypes.basic(sema::Type::LongLong);
+    LValue il; il.kind = LValue::Local; il.local = index; il.type = lng;
+    store(il, constant(n, lng, line), lng, line);
+}
+
 void IrGen::copyConstruct(const sema::Type* t, int dst, int src, int line, const sema::Type* srcType)
 {
     const sema::Type* u = m_semaTypes.unqualified(m_semaTypes.unref(t));
     if (u->kind == sema::Type::Array && needsCopyCtor(u)) {
         const sema::Type* eu = m_semaTypes.unqualified(u->inner);
         const sema::Type* lng = m_semaTypes.basic(sema::Type::LongLong);
+        int built = -1, rest = -1;
+        if (u->arraySize > 1 && needsDtor(eu)) rest = registerElements(eu, dst, built, line);   // destroyed when a later element's copy throws (row G116)
         for (long i = 0; i < u->arraySize; ++i) {
             int d, s;
             IrInst ad = make(IrInst::AddrIndex, m_semaTypes.pointer(eu), line); ad.extra = sizeOf(eu); ad.args.push_back(IrOperand::temp(dst, oldType(m_semaTypes.pointer(eu)))); ad.args.push_back(IrOperand::imm(i, oldType(lng))); d = emit(ad);
@@ -2601,8 +2713,10 @@ void IrGen::copyConstruct(const sema::Type* t, int dst, int src, int line, const
             const sema::Type* sa = srcType ? m_semaTypes.unref(srcType) : 0;
             const size_t mark = m_temps.size();
             copyConstruct(eu, d, s, line, sa && sa->kind == sema::Type::Array ? sa->inner : 0);
+            if (rest >= 0 && i + 1 < u->arraySize) elementsBuilt(built, i + 1, line);
             endFullExpr(line, mark);   // an element's default argument temporaries, after its copy as cl (row G107)
         }
+        if (rest >= 0) clearFlag(rest, line);
         return;
     }
     Symbol* ctor = u->kind == sema::Type::Class && needsCopyCtor(u) ? findCopyCtor(u->decl, srcType) : 0;
@@ -2626,7 +2740,8 @@ void IrGen::copyAssign(const sema::Type* t, int dst, int src, int line, const se
         return;
     }
     Symbol* op = u->kind == sema::Type::Class && needsCopyAssign(u) ? findCopyAssign(u->decl, srcType) : 0;
-    if (op) callSpecial(op, dst, src, line);
+    const size_t mark = m_temps.size();
+    if (op) { callSpecial(op, dst, src, line, srcType ? srcType : u); endFullExpr(line, mark); }   // a class result dies with the assignment
     else copyBytes(dst, src, copySize(u), line);
 }
 
@@ -2738,7 +2853,11 @@ int IrGen::materialize(cxx::Expr* e, const sema::Type* t, int dst, int line)
     if (sameClass && x->kind == cxx::Expr::Call && s && s->kind == Symbol::Function && !s->isConstructor && s->type && s->type->kind == sema::Type::Function && !isReference(s->type->inner) && !x->semaLvalue)
         return call(x, dst);
     if (!sameClass && u->kind == sema::Type::Class && u->decl && xt->kind == sema::Type::Class && xt->decl && isBaseOf(xt->decl, u->decl)) {
-        // an object of a derived class: its base part is copied (slicing)
+        // an object of a derived class: built by the constructor sema chose when that is no copy constructor
+        // (Sema::derivedSourceCtor, 8.5/14; row G195: B(const D&) beside B(const B&)), else its base part is copied
+        // (slicing)
+        for (cxx::Expr* y = e; y; y = y->kind == cxx::Expr::Paren && !y->kids.empty() ? y->kids[0] : 0)
+            if (y->semaCtor && y->semaCtor->kind == Symbol::Function && y->semaCtor->isConstructor && y->semaCtor->ownerClass == u->decl) { std::vector<cxx::Expr*> one; one.push_back(e); return construct(y->semaCtor, dst, one, 0, line); }
         // a prvalue is evaluated once (value: a temporary destroyed at the end of the full-expression)
         int src;
         if (x->semaLvalue) { LValue xl = lvalue(e); src = xl.kind == LValue::None ? value(e) : addressOf(xl, line); }
@@ -3585,6 +3704,7 @@ int IrGen::call(cxx::Expr* e, int sretAddr)
             std::string name = callee->kind == cxx::Expr::Name ? callee->name.last() : callee->kind == cxx::Expr::Member ? callee->name.last() : "?";
             if (callee->kind == cxx::Expr::Member) { cxx::Expr* obj = callee->kids[0]; in.args.push_back(IrOperand::temp(callee->arrowMember ? value(obj) : addressOf(lvalue(obj), line), oldType(m_semaTypes.decay(exprType(obj))))); }
             in.sub = name + "?";
+            refuseUnresolved(name == "?" ? std::string("a call was not resolved: what it names is no function") : "the call of '" + name + "' was not resolved", line);
         }
         in.variadic = !pft || pft->variadic;
         callArguments(0, pft, e->kids, 1, 2, line, argOps);
@@ -3753,6 +3873,7 @@ int IrGen::value(cxx::Expr* e)
     case cxx::Expr::This: return m_out->hasThis ? thisTemp(line) : constant(0, t, line);
     case cxx::Expr::Name: {
         Symbol* s = e->semaSym;
+        if (s && s->kind == Symbol::FunctionTemplate) { refuseUnresolved("nothing chooses a specialisation of the function template '" + e->name.text() + "' named here", line); return constant(0, t, line); }
         if (s && (s->kind == Symbol::Function || s->kind == Symbol::FunctionTemplate)) { need(s); refuseIntrinsicAddress(s, line); IrInst in = make(IrInst::AddrGlobal, 0, line); in.type = m_types.function(oldType(s->type ? s->type->inner : 0)); in.args.push_back(IrOperand::global(irName(s), in.type)); return emit(in); }
         if (s && s->kind == Symbol::Enumerator) return constant(s->constValue, t, line);
         LValue lv = lvalue(e);
@@ -3802,6 +3923,9 @@ int IrGen::value(cxx::Expr* e)
             return r;
         }
         const bool reinterpret = e->kind == cxx::Expr::NamedCast && e->text == "reinterpret_cast";
+        // a scalar is read through the reference the cast makes (the review of row G125: `int a = static_cast<const
+        // int&>(i);` was i's address, its low half)
+        if (isReference(exprType(e)) && !byAddress(t) && t->kind != sema::Type::Function) { const LValue r = lvalue(e); if (r.kind != LValue::None) return load(r, t, line); }
         if (isReference(exprType(e))) { LValue inner = lvalue(e->kids[0]); if (inner.kind != LValue::None) return reinterpret ? addressOf(inner, line) : convert(addressOf(inner, line), m_semaTypes.pointer(inner.type), m_semaTypes.pointer(t), line); }
         if (reinterpret && t->isPointer() && m_semaTypes.decay(exprType(e->kids[0]))->isPointer()) return value(e->kids[0]);   // the same address
         return convert(value(e->kids[0]), exprType(e->kids[0]), t, line);
@@ -3905,6 +4029,9 @@ int IrGen::value(cxx::Expr* e)
     }
     case cxx::Expr::Cond: {
         const sema::Type* ct = m_semaTypes.unqualified(t);
+        // (a scalar lvalue is read through its address; one with a bit-field operand, or with operands that differ in
+        // const, by the values of its operands: rows G125, G130)
+        if (e->semaLvalue && !isClassType(ct) && ct->isScalar() && (bitFieldValue(e) || m_semaTypes.unref(exprType(e->kids[1])) != m_semaTypes.unref(exprType(e->kids[2])))) return conditional(e, false);
         int r = conditional(e, isClassType(ct) || e->semaLvalue);
         // two functions of one type: the result is the chosen function, whose value is its address (row G72: it was
         // loaded from the function's code)
@@ -4254,11 +4381,33 @@ void IrGen::initAggregate(const sema::Type* t, int addr, const std::vector<cxx::
     size_t parts = 0;
     if (u->kind == sema::Type::Array) parts = u->arraySize > 0 ? static_cast<size_t>(u->arraySize) : 0;
     else if (u->kind == sema::Type::Class && u->decl) parts = u->decl->isUnion ? (u->decl->fields.empty() ? 0 : 1) : u->decl->fields.size();
+    // 15.2/2 (row G198): what is built is destroyed when building a later element or member throws, until the object is
+    // complete: an array's elements by one cleanup that counts them, a class's members by one each. lastCall: the last
+    // part whose initialisation may call something; nothing before it is at risk after it
+    const bool array = u->kind == sema::Type::Array;
+    size_t lastCall = 0;
+    for (size_t i = parts; i > 1 && lastCall == 0; --i) {
+        if (array && i > elems.size()) { if (partCalls(u->inner, 0)) lastCall = i - 1; else i = elems.size() + 1; continue; }   // (the elements past the list are all alike)
+        if (partCalls(array ? u->inner : u->decl->fields[i - 1]->type, i - 1 < elems.size() ? elems[i - 1] : 0)) lastCall = i - 1;
+    }
+    std::vector<int> built;
+    int count = -1;
+    // (elements that hold references get a cleanup each, as members do: one is destroyed before the temporaries its
+    // references are bound to, which a cleanup of all the elements, older than those, could not do; row G219)
+    const bool apart = array && holdsReference(u->inner, 0);
+    if (array && !apart && lastCall > 0 && needsDtor(u->inner)) built.push_back(registerElements(u->inner, addr, count, line));
     for (size_t i = 0; i < parts; ++i) {
+        if (count >= 0 && i > 0 && i <= lastCall) elementsBuilt(count, static_cast<long>(i), line);
+        else if (!array && i > 0 && i <= lastCall && !isReference(u->decl->fields[i - 1]->type) && needsDtor(u->decl->fields[i - 1]->type))
+            built.push_back(registerPart(u->decl->fields[i - 1]->name, u->decl->fields[i - 1]->type, subobject(addr, u, u->decl->fields[i - 1]->name, u->decl->fields[i - 1]->offset, u->decl->fields[i - 1]->type, line), line));
         const sema::Type* et;
         int eaddr;
         if (u->kind == sema::Type::Array) {
             et = u->inner;
+            if (apart && i > 0 && i <= lastCall && needsDtor(et)) {
+                IrInst pi = make(IrInst::AddrIndex, m_semaTypes.pointer(et), line); pi.extra = sizeOf(et); pi.args.push_back(IrOperand::temp(addr, oldType(m_semaTypes.pointer(et)))); pi.args.push_back(IrOperand::imm(static_cast<long>(i - 1), m_types.builtin(Type::LongLong)));
+                built.push_back(registerPart("elem", et, emit(pi), line));
+            }
             IrInst ai = make(IrInst::AddrIndex, m_semaTypes.pointer(et), line); ai.extra = sizeOf(et); ai.args.push_back(IrOperand::temp(addr, oldType(m_semaTypes.pointer(et)))); ai.args.push_back(IrOperand::imm(static_cast<long>(i), m_types.builtin(Type::LongLong)));
             eaddr = emit(ai);
         } else {
@@ -4269,6 +4418,14 @@ void IrGen::initAggregate(const sema::Type* t, int addr, const std::vector<cxx::
         if (i >= elems.size()) { constructDefault(et, eaddr, line); nullMemberPointers(et, eaddr, line); continue; }
         cxx::Expr* x = elems[i];
         if (x->kind == cxx::Expr::Error) continue;
+        if (isReference(et)) {
+            // a reference member is bound, not copied into (8.5.1/2, 8.5.3, row G219)
+            LValue rl; rl.kind = LValue::Mem; rl.addr = eaddr; rl.type = et;
+            std::string statics;
+            if (!m_aggregateGlobal.empty()) { ++m_aggregateRefs; statics = m_aggregateGlobal + "$ref" + (m_aggregateRefs > 1 ? numText(m_aggregateRefs) : std::string()); }
+            bindReference(rl, statics, et, x, line);
+            continue;
+        }
         if (x->kind == cxx::Expr::InitList) { initAggregate(et, eaddr, x->kids, false, line); continue; }
         if (x->kind == cxx::Expr::StringLit && m_semaTypes.unref(et)->kind == sema::Type::Array) { copyLiteral(m_semaTypes.unqualified(m_semaTypes.unref(et)), eaddr, x, false, line); continue; }   // the tail was zeroed with the object
         if (isClassType(et)) { materialize(x, et, eaddr, line); continue; }
@@ -4276,6 +4433,36 @@ void IrGen::initAggregate(const sema::Type* t, int addr, const std::vector<cxx::
         if (u->kind == sema::Type::Class) bitField(el, u->decl->fields[i]);
         store(el, convert(value(x), exprType(x), et, line), et, line);
     }
+    if (m_tableEh) { if (!built.empty()) retireEntries(built, false, line); }
+    else for (size_t k = built.size(); k > 0; --k) clearFlag(built[k - 1], line);
+}
+
+// an aggregate's element of type t holds a reference member, its own or one of a member's (not a class with constructors,
+// whose references are its own affair)
+bool IrGen::holdsReference(const sema::Type* t, int depth) const
+{
+    while (t && t->kind == sema::Type::Array) t = t->inner;
+    if (!t || depth > 32 || t->kind != sema::Type::Class || !t->decl || t->decl->hasUserCtor) return false;
+    for (size_t f = 0; f < t->decl->fields.size(); ++f) if (isReference(t->decl->fields[f]->type) || holdsReference(t->decl->fields[f]->type, depth + 1)) return true;
+    return false;
+}
+
+// a dynamic_cast in x: one to a reference throws std::bad_cast, though it calls nothing the source wrote
+static bool holdsDynamicCast(const cxx::Expr* x)
+{
+    if (!x) return false;
+    if (x->kind == cxx::Expr::NamedCast && x->text == "dynamic_cast") return true;
+    for (size_t k = 0; k < x->kids.size(); ++k) if (holdsDynamicCast(x->kids[k])) return true;
+    return false;
+}
+
+// whether building a part of type t of an aggregate from x (0: an element the list leaves out) may throw
+bool IrGen::partCalls(const sema::Type* t, cxx::Expr* x) const
+{
+    if (!x) return needsDefaultCtor(t);
+    const sema::Type* e = m_semaTypes.unqualified(m_semaTypes.unref(t));
+    while (e->kind == sema::Type::Array) e = m_semaTypes.unqualified(e->inner);
+    return e->kind == sema::Type::Class || !pureExpr(x, 0) || holdsDynamicCast(x);
 }
 
 // the classes of the temporaries a reference bound directly to x is bound to: x through parentheses, .member and
@@ -4369,7 +4556,134 @@ void IrGen::staticTemporary(const std::string& name, cxx::Expr* init, const sema
         callFunction(fs, obj, addressOf(tl, line), none, 0, true, line);
     }
     else materialize(init, ot, addressOf(tl, line), line);
-    if (needsDtor(ot)) registerAtExit(g.name, ot, line);
+    if (needsDtor(ot)) destroyAtExit(g.name, ot, line);
+}
+
+// the reference at lv (a local's or a global's slot, or a member in memory: lv.addr) is bound to initE as 8.5.3 has it.
+// statics: the name its temporary gets in static storage, where the reference, or the aggregate it is a member of (row
+// G219), has static storage duration; empty for an automatic one, whose temporary lives to the end of the block
+void IrGen::bindReference(const LValue& lv, const std::string& statics, const sema::Type* t, cxx::Expr* initE, int line)
+{
+    const sema::Type* u = m_semaTypes.unqualified(m_semaTypes.unref(t));
+    size_t tempsBefore = m_temps.size();
+    // a temporary of the referenced type when the initializer is a prvalue or of another type (8.5.3/5):
+    // `const int& r = 5`, `const double& d = i`, `const std::string& s = "x"` (a converting constructor); it
+    // lives as long as the reference (its cleanup is the block's); a class of the referenced type or derived
+    // from it, and every lvalue of the type, is bound directly
+    const sema::Type* srcT = m_semaTypes.unqualified(m_semaTypes.unref(exprType(initE)));
+    LValue src;
+    const bool classTarget = isClassType(u);
+    bool viaTemp = classTarget ? (srcT->kind != sema::Type::Class || (srcT != u && !(srcT->decl && u->decl && isBaseOf(srcT->decl, u->decl))))
+                               : ((srcT != u && !(srcT->kind == sema::Type::Array && u->kind == sema::Type::Array) && !(srcT->kind == sema::Type::Function && u->kind == sema::Type::Function)) || bitFieldValue(initE));
+    // a namespace-scope or static reference bound to a class prvalue of its class or a derived one (row G112)
+    const bool staticTemp = !viaTemp && !statics.empty() && classTarget && !initE->semaLvalue && isClassType(exprType(initE)) && !isReference(exprType(initE));
+    // a namespace-scope or static reference bound to a member of a class prvalue (a member's member, an element
+    // of a member array): the complete temporary lives as long as the reference (12.2/5), so it is built in
+    // static storage as the prvalue itself is below, and the subobject bound (row G122: `const int& k =
+    // R(7).v;` and `const R& r = W(10).a;` destroyed it at the end of the initialiser, a static local's on
+    // leaving the function). Nothing between the temporary's construction and the binding may throw: an index is a
+    // constant (the review's `W(k).arr[may(k)]` left the temporary registered and not destroyed); a bit-field is
+    // no object to bind (row G125)
+    bool staticWhole = false;
+    if (!viaTemp && !staticTemp && !statics.empty()) {
+        cxx::Expr* x = initE;
+        bool sub = false;
+        for (;;) {
+            if (x->kind == cxx::Expr::Paren && !x->kids.empty()) x = x->kids[0];
+            else if (x->kind == cxx::Expr::Member && !x->arrowMember && !x->kids.empty() && x->semaSym && x->semaSym->kind == Symbol::Variable && !x->semaSym->isStatic && x->semaSym->bitWidth < 0 && !isReference(x->semaSym->type) && isClassType(exprType(x->kids[0]))) { x = x->kids[0]; sub = true; }
+            else if (x->kind == cxx::Expr::Index && !x->semaSym && x->kids.size() == 2 && x->kids[1]->semaConst && m_semaTypes.unref(exprType(x->kids[0]))->kind == sema::Type::Array) { x = x->kids[0]; sub = true; }
+            else break;
+        }
+        if (sub && !x->semaLvalue && isClassType(exprType(x)) && !isReference(exprType(x))) {
+            const sema::Type* ot = m_semaTypes.unqualified(exprType(x));
+            staticTemporary(statics, x, ot, line);
+            cxx::Expr* const savedPlaced = m_placed;
+            const LValue savedAt = m_placedAt;
+            m_placed = x;
+            m_placedAt = LValue(); m_placedAt.kind = LValue::Global; m_placedAt.global = statics; m_placedAt.type = ot;
+            src = lvalue(initE);
+            m_placed = savedPlaced; m_placedAt = savedAt;
+            staticWhole = true;
+        }
+    }
+    if (!viaTemp && !staticTemp && !staticWhole) { src = lvalue(initE); if (src.kind == LValue::None && !classTarget) viaTemp = true; }
+    int addr;
+    if (viaTemp && statics.empty()) {
+        int slot = newLocal("tmp.ref", u, true);
+        LValue tl; tl.kind = LValue::Local; tl.local = slot; tl.type = u;
+        // the bound temporary is the block's object; the temporaries made to build it die with the full-expression
+        if (classTarget) { materialize(initE, u, addressOf(tl, line), line); if (needsDtor(u)) registerCleanup(slot, u, false, 0, line); }
+        else store(tl, convert(value(initE), exprType(initE), u, line), u, line);
+        addr = addressOf(tl, line);
+    } else if (viaTemp) {
+        // a namespace-scope or static reference: its temporary is static storage of this module, destroyed
+        // with the globals when it has a destructor
+        IrGlobal g;
+        g.name = statics;
+        g.size = sizeOf(u) > 0 ? sizeOf(u) : 8;
+        g.isFloat = u->isFloating();
+        g.internal = true;
+        g.align = alignOf(u);
+        if (m_x86) m_x86->addGlobal(g);
+        LValue tl; tl.kind = LValue::Global; tl.global = g.name; tl.type = u;
+        if (classTarget) { materialize(initE, u, addressOf(tl, line), line); if (needsDtor(u)) destroyAtExit(g.name, u, line); }
+        else store(tl, convert(value(initE), exprType(initE), u, line), u, line);
+        addr = addressOf(tl, line);
+    } else if (staticTemp) {
+        // a namespace-scope or static reference bound to a class prvalue: the temporary lives as long as the
+        // reference (12.2/5), static storage of this module destroyed with the globals as a converted one's above
+        // (row G112: it died at the end of the initialiser, before main); of its own class, a derived one too
+        const sema::Type* ot = srcT;
+        staticTemporary(statics, initE, ot, line);
+        LValue tl; tl.kind = LValue::Global; tl.global = statics; tl.type = ot;
+        addr = convert(addressOf(tl, line), m_semaTypes.pointer(ot), m_semaTypes.pointer(u), line);
+        viaTemp = true;   // (bound: none of the full-expression's temporaries is kept below)
+    } else {
+        addr = src.kind == LValue::None ? value(initE) : addressOf(src, line);
+        addr = convert(addr, m_semaTypes.pointer(src.kind == LValue::None ? m_semaTypes.unref(exprType(initE)) : src.type), m_semaTypes.pointer(u), line);
+    }
+    if (lv.kind == LValue::Local) { IrInst st = make(IrInst::StoreLocal, t, line); st.args.push_back(IrOperand::local(lv.local, oldType(t))); st.args.push_back(IrOperand::temp(addr, oldType(m_semaTypes.pointer(u)))); emit(st); }
+    else if (lv.kind == LValue::Mem) { IrInst st = make(IrInst::StoreMem, m_semaTypes.pointer(u), line); st.args.push_back(IrOperand::temp(lv.addr, oldType(m_semaTypes.pointer(t)))); st.args.push_back(IrOperand::temp(addr, oldType(m_semaTypes.pointer(u)))); emit(st); }
+    else { IrInst st = make(IrInst::StoreGlobal, t, line); st.args.push_back(IrOperand::global(lv.global, oldType(t))); st.args.push_back(IrOperand::temp(addr, oldType(m_semaTypes.pointer(u)))); emit(st); }
+    // 12.2/5: the temporary the reference is bound to (or whose subobject it is bound to) lives as long as
+    // the reference; the other temporaries of the initializer (the arguments of its constructor, a temporary
+    // passed through a function returning a reference: `const T& r = pass(T())`) die at the end of the
+    // full expression. The bound one is the last registered when the initializer is a class prvalue (its
+    // own temporary is registered after its arguments'); a conditional keeps both arms' (guarded by their flags).
+    // A temporary of the referenced type made by a conversion is bound (the block's object above, or destroyed at
+    // exit), and the temporaries its conversion made die at the end of the full-expression: `const Arr& r =
+    // View(5, 6)` destroys the View there
+    // (a local reference's: a namespace-scope or static reference has no block whose end could destroy one, its
+    // bound temporary is static storage above, and what it does not bind dies with the full-expression: `const
+    // int& r = RM().ref;` kept the RM until the last initialiser had run)
+    if (!viaTemp && statics.empty()) keepBoundTemporary(initE, tempsBefore);
+}
+
+// a temporary of static storage is destroyed at exit; one a static aggregate's reference member is bound to, once the
+// aggregate is complete: until then it is a part of it, destroyed when a later initialiser throws (15.2/2)
+void IrGen::destroyAtExit(const std::string& global, const sema::Type* t, int line)
+{
+    if (m_aggregateGlobal.empty()) { registerAtExit(global, t, line); return; }
+    LValue tl; tl.kind = LValue::Global; tl.global = global; tl.type = t;
+    m_aggregateParts.push_back(registerPart("ref", t, addressOf(tl, line), line));
+    m_aggregateExits.push_back(std::make_pair(global, t));
+}
+
+// the aggregate var (of type u, at addr) from its brace list; the temporaries its reference members are bound to live as
+// long as it (12.2/5): in static storage for one of static storage (global: its name)
+void IrGen::initDeclaredAggregate(const sema::Type* u, int addr, const std::vector<cxx::Expr*>& elems, const LValue& lv, int line)
+{
+    m_aggregateGlobal = lv.kind == LValue::Global ? lv.global : std::string();
+    m_aggregateRefs = 0;
+    m_aggregateParts.clear();
+    m_aggregateExits.clear();
+    initAggregate(u, addr, elems, lv.kind == LValue::Local, line);
+    m_aggregateGlobal.clear();
+    if (m_tableEh) { if (!m_aggregateParts.empty()) retireEntries(m_aggregateParts, false, line); }
+    else for (size_t k = m_aggregateParts.size(); k > 0; --k) clearFlag(m_aggregateParts[k - 1], line);
+    for (size_t k = 0; k < m_aggregateExits.size(); ++k) registerAtExit(m_aggregateExits[k].first, m_aggregateExits[k].second, line);
+    m_aggregateParts.clear();
+    m_aggregateExits.clear();
 }
 
 void IrGen::initObject(const LValue& lv, const sema::Type* t, Symbol* var, cxx::InitDeclarator& id, int line)
@@ -4377,98 +4691,7 @@ void IrGen::initObject(const LValue& lv, const sema::Type* t, Symbol* var, cxx::
     const sema::Type* u = m_semaTypes.unqualified(m_semaTypes.unref(t));
     if (isReference(t)) {
         if (id.init.args.empty()) return;
-        cxx::Expr* initE = id.init.args[0];
-        size_t tempsBefore = m_temps.size();
-        // a temporary of the referenced type when the initializer is a prvalue or of another type (8.5.3/5):
-        // `const int& r = 5`, `const double& d = i`, `const std::string& s = "x"` (a converting constructor); it
-        // lives as long as the reference (its cleanup is the block's); a class of the referenced type or derived
-        // from it, and every lvalue of the type, is bound directly
-        const sema::Type* srcT = m_semaTypes.unqualified(m_semaTypes.unref(exprType(initE)));
-        LValue src;
-        const bool classTarget = isClassType(u);
-        bool viaTemp = classTarget ? (srcT->kind != sema::Type::Class || (srcT != u && !(srcT->decl && u->decl && isBaseOf(srcT->decl, u->decl))))
-                                   : (srcT != u && !(srcT->kind == sema::Type::Array && u->kind == sema::Type::Array) && !(srcT->kind == sema::Type::Function && u->kind == sema::Type::Function));
-        // a namespace-scope or static reference bound to a class prvalue of its class or a derived one (row G112)
-        const bool staticTemp = !viaTemp && lv.kind == LValue::Global && classTarget && !initE->semaLvalue && isClassType(exprType(initE)) && !isReference(exprType(initE));
-        // a namespace-scope or static reference bound to a member of a class prvalue (a member's member, an element
-        // of a member array): the complete temporary lives as long as the reference (12.2/5), so it is built in
-        // static storage as the prvalue itself is below, and the subobject bound (row G122: `const int& k =
-        // R(7).v;` and `const R& r = W(10).a;` destroyed it at the end of the initialiser, a static local's on
-        // leaving the function). Nothing between the temporary's construction and the binding may throw: an index is a
-        // constant (the review's `W(k).arr[may(k)]` left the temporary registered and not destroyed); a bit-field is
-        // no object to bind (row G125)
-        bool staticWhole = false;
-        if (!viaTemp && !staticTemp && lv.kind == LValue::Global) {
-            cxx::Expr* x = initE;
-            bool sub = false;
-            for (;;) {
-                if (x->kind == cxx::Expr::Paren && !x->kids.empty()) x = x->kids[0];
-                else if (x->kind == cxx::Expr::Member && !x->arrowMember && !x->kids.empty() && x->semaSym && x->semaSym->kind == Symbol::Variable && !x->semaSym->isStatic && x->semaSym->bitWidth < 0 && !isReference(x->semaSym->type) && isClassType(exprType(x->kids[0]))) { x = x->kids[0]; sub = true; }
-                else if (x->kind == cxx::Expr::Index && !x->semaSym && x->kids.size() == 2 && x->kids[1]->semaConst && m_semaTypes.unref(exprType(x->kids[0]))->kind == sema::Type::Array) { x = x->kids[0]; sub = true; }
-                else break;
-            }
-            if (sub && !x->semaLvalue && isClassType(exprType(x)) && !isReference(exprType(x))) {
-                const sema::Type* ot = m_semaTypes.unqualified(exprType(x));
-                staticTemporary(lv.global + "$ref", x, ot, line);
-                cxx::Expr* const savedPlaced = m_placed;
-                const LValue savedAt = m_placedAt;
-                m_placed = x;
-                m_placedAt = LValue(); m_placedAt.kind = LValue::Global; m_placedAt.global = lv.global + "$ref"; m_placedAt.type = ot;
-                src = lvalue(initE);
-                m_placed = savedPlaced; m_placedAt = savedAt;
-                staticWhole = true;
-            }
-        }
-        if (!viaTemp && !staticTemp && !staticWhole) { src = lvalue(initE); if (src.kind == LValue::None && !classTarget) viaTemp = true; }
-        int addr;
-        if (viaTemp && lv.kind == LValue::Local) {
-            int slot = newLocal("tmp.ref", u, true);
-            LValue tl; tl.kind = LValue::Local; tl.local = slot; tl.type = u;
-            // the bound temporary is the block's object; the temporaries made to build it die with the full-expression
-            if (classTarget) { materialize(initE, u, addressOf(tl, line), line); if (needsDtor(u)) registerCleanup(slot, u, false, 0, line); }
-            else store(tl, convert(value(initE), exprType(initE), u, line), u, line);
-            addr = addressOf(tl, line);
-        } else if (viaTemp) {
-            // a namespace-scope or static reference: its temporary is static storage of this module, destroyed
-            // with the globals when it has a destructor
-            IrGlobal g;
-            g.name = lv.global + "$ref";
-            g.size = sizeOf(u) > 0 ? sizeOf(u) : 8;
-            g.isFloat = u->isFloating();
-            g.internal = true;
-            g.align = alignOf(u);
-            if (m_x86) m_x86->addGlobal(g);
-            LValue tl; tl.kind = LValue::Global; tl.global = g.name; tl.type = u;
-            if (classTarget) { materialize(initE, u, addressOf(tl, line), line); if (needsDtor(u)) registerAtExit(g.name, u, line); }
-            else store(tl, convert(value(initE), exprType(initE), u, line), u, line);
-            addr = addressOf(tl, line);
-        } else if (staticTemp) {
-            // a namespace-scope or static reference bound to a class prvalue: the temporary lives as long as the
-            // reference (12.2/5), static storage of this module destroyed with the globals as a converted one's above
-            // (row G112: it died at the end of the initialiser, before main); of its own class, a derived one too
-            const sema::Type* ot = srcT;
-            staticTemporary(lv.global + "$ref", initE, ot, line);
-            LValue tl; tl.kind = LValue::Global; tl.global = lv.global + "$ref"; tl.type = ot;
-            addr = convert(addressOf(tl, line), m_semaTypes.pointer(ot), m_semaTypes.pointer(u), line);
-            viaTemp = true;   // (bound: none of the full-expression's temporaries is kept below)
-        } else {
-            addr = src.kind == LValue::None ? value(initE) : addressOf(src, line);
-            addr = convert(addr, m_semaTypes.pointer(src.kind == LValue::None ? m_semaTypes.unref(exprType(initE)) : src.type), m_semaTypes.pointer(u), line);
-        }
-        if (lv.kind == LValue::Local) { IrInst st = make(IrInst::StoreLocal, t, line); st.args.push_back(IrOperand::local(lv.local, oldType(t))); st.args.push_back(IrOperand::temp(addr, oldType(m_semaTypes.pointer(u)))); emit(st); }
-        else { IrInst st = make(IrInst::StoreGlobal, t, line); st.args.push_back(IrOperand::global(lv.global, oldType(t))); st.args.push_back(IrOperand::temp(addr, oldType(m_semaTypes.pointer(u)))); emit(st); }
-        // 12.2/5: the temporary the reference is bound to (or whose subobject it is bound to) lives as long as
-        // the reference; the other temporaries of the initializer (the arguments of its constructor, a temporary
-        // passed through a function returning a reference: `const T& r = pass(T())`) die at the end of the
-        // full expression. The bound one is the last registered when the initializer is a class prvalue (its
-        // own temporary is registered after its arguments'); a conditional keeps both arms' (guarded by their flags).
-        // A temporary of the referenced type made by a conversion is bound (the block's object above, or destroyed at
-        // exit), and the temporaries its conversion made die at the end of the full-expression: `const Arr& r =
-        // View(5, 6)` destroys the View there
-        // (a local reference's: a namespace-scope or static reference has no block whose end could destroy one, its
-        // bound temporary is static storage above, and what it does not bind dies with the full-expression: `const
-        // int& r = RM().ref;` kept the RM until the last initialiser had run)
-        if (!viaTemp && lv.kind == LValue::Local) keepBoundTemporary(initE, tempsBefore);
+        bindReference(lv, lv.kind == LValue::Global ? lv.global + "$ref" : std::string(), t, id.init.args[0], line);
         return;
     }
     if (u->kind == sema::Type::Class && u->decl) {
@@ -4485,7 +4708,7 @@ void IrGen::initObject(const LValue& lv, const sema::Type* t, Symbol* var, cxx::
         if (id.init.kind == cxx::Initializer::Parens && sameClass && (!var->initCtor || var->initCtor == findSpecial(u->decl, 'c'))) { materialize(src, u, addr, line); return; }
         if (var->initCtor) { construct(var->initCtor, addr, id.init.args, 0, line); return; }
         if (id.init.kind == cxx::Initializer::None) { constructDefault(u, addr, line); return; }
-        if (id.init.kind == cxx::Initializer::Brace) initAggregate(u, addr, id.init.args, lv.kind == LValue::Local, line);
+        if (id.init.kind == cxx::Initializer::Brace) initDeclaredAggregate(u, addr, id.init.args, lv, line);
         return;
     }
     if (u->kind == sema::Type::Array) {
@@ -4499,7 +4722,7 @@ void IrGen::initObject(const LValue& lv, const sema::Type* t, Symbol* var, cxx::
             return;
         }
         if (id.init.kind != cxx::Initializer::Brace) { constructDefault(u, addr, line); return; }
-        initAggregate(u, addr, id.init.args, lv.kind == LValue::Local, line);
+        initDeclaredAggregate(u, addr, id.init.args, lv, line);
         return;
     }
     if (id.init.args.empty()) return;
@@ -6246,6 +6469,15 @@ void IrGen::genImplicit(Symbol* fn)
         // member's copy assignment operator does (12.8/10), and assigns from const subobjects otherwise (row G108)
         const sema::Type* p0 = fn->params.empty() || !fn->params[0]->type ? 0 : fn->params[0]->type;
         const bool srcConst = p0 && isReference(p0) && p0->inner->isConst && constCopyable(cls, 0, assign), srcVolatile = p0 && isReference(p0) && p0->inner->isVolatile;
+        // 15.2/2 (row G116): a base or a member already copied is destroyed when the copy of a later one throws, as a
+        // constructor's are (constructorInit): those before the last one whose copy calls a constructor
+        size_t copied = 0, lastCopy = 0;
+        if (!assign) {
+            size_t n = 0;
+            for (size_t v = 0; v < cls->vbases.size(); ++v) { ++n; if (needsCopyCtor(cls->vbases[v]->type)) lastCopy = n; }
+            for (size_t b = 0; b < cls->bases.size(); ++b) if (cls->bases[b].cls && !cls->bases[b].isVirtual) { ++n; if (needsCopyCtor(cls->bases[b].cls->type)) lastCopy = n; }
+            for (size_t f = 0; f < cls->fields.size(); ++f) { ++n; if (!isReference(cls->fields[f]->type) && needsCopyCtor(cls->fields[f]->type)) lastCopy = n; }
+        }
         if (hasVbases(cls) && !assign && m_vbFlagSlot >= 0) {
             // the most derived object's copy: vbptrs and virtual bases first (the source's found through its vbptr)
             const sema::Type* it = m_semaTypes.basic(sema::Type::Int);
@@ -6253,6 +6485,8 @@ void IrGen::genImplicit(Symbol* fn)
             int vb = m_out->newBlock("vbases"), jb = m_out->newBlock("vbases.done");
             condbr(toBool(load(fl, it, line), it, line), vb, jb, line);
             m_block = vb;
+            const size_t vbFlagged = m_flagged.size();
+            if (m_tableEh) ++m_deferRegions;   // their cleanups get their regions at the join, as constructorInit's
             storeVbptrs(cls, self, line);
             for (size_t v = 0; v < cls->vbases.size(); ++v) {
                 Symbol* base = cls->vbases[v];
@@ -6262,9 +6496,12 @@ void IrGen::genImplicit(Symbol* fn)
                 copyConstruct(base->type, d, s, line, m_semaTypes.qualified(base->type, srcConst, srcVolatile));
                 endFullExpr(line);   // the temporaries of its default arguments (row G107)
                 m_ctorFlag = 1;
+                if (++copied < lastCopy && needsDtor(base->type)) m_flagged[static_cast<size_t>(registerPart(base->name, base->type, d, line))].baseSubobject = true;
             }
+            if (m_tableEh) suspendRegions(vbFlagged, line, false);
             br(jb, line);
             m_block = jb;
+            if (m_tableEh) { --m_deferRegions; openDeferredRegions(vbFlagged, line); }
         }
         for (size_t b = 0; b < cls->bases.size(); ++b) {
             Symbol* base = cls->bases[b].cls;
@@ -6279,6 +6516,7 @@ void IrGen::genImplicit(Symbol* fn)
             m_ctorFlag = 0;
             if (assign) copyAssign(base->type, d, s, line, m_semaTypes.qualified(base->type, srcConst, srcVolatile)); else { copyConstruct(base->type, d, s, line, m_semaTypes.qualified(base->type, srcConst, srcVolatile)); endFullExpr(line); }
             m_ctorFlag = 1;
+            if (!assign && ++copied < lastCopy && needsDtor(base->type)) m_flagged[static_cast<size_t>(registerPart(base->name, base->type, d, line))].baseSubobject = true;
         }
         if (!assign) storeVptr(cls, self, line);
         for (size_t f = 0; f < cls->fields.size(); ++f) {
@@ -6289,6 +6527,7 @@ void IrGen::genImplicit(Symbol* fn)
             if (isReference(fld->type)) copyBytes(d, s, 8, line);
             else if (assign) copyAssign(ft, d, s, line, fld->isMutable ? ft : m_semaTypes.qualified(ft, ft->isConst || srcConst, ft->isVolatile || srcVolatile));
             else { copyConstruct(ft, d, s, line, fld->isMutable ? ft : m_semaTypes.qualified(ft, ft->isConst || srcConst, ft->isVolatile || srcVolatile)); endFullExpr(line); }
+            if (!assign && ++copied < lastCopy && !isReference(fld->type) && needsDtor(ft)) registerPart(fld->name, ft, d, line);
         }
         if (assign) {
             IrInst r = make(IrInst::Ret, 0, line);
@@ -6463,7 +6702,8 @@ void IrGen::generate(std::vector<IrFunction*>& out)
     drainQueue();   // the implicit constructors the initialiser is the first to call (`struct Leaf : Base {}; Leaf g;`)
     // the destructor thunks call destructors that may not be generated yet, and those may build static locals
     // that register further thunks
-    while (m_exitThunksDone < m_exitThunks.size()) {
+    while (m_exitThunksDone < m_exitThunks.size() || registerUsedMembers()) {
+        genComdatInitializers();
         genExitThunks();
         drainQueue();
     }
@@ -6849,7 +7089,12 @@ void IrGen::registerMetadata(X86Module& x86, bool msvc)
             g.internal = hasInternalLinkage(s);
             // a static data member of a class template instantiation: one object for the program (14.7.1), a
             // COMDAT every unit that instantiates it defines, as cl emits it
-            g.linkOnce = s->isMember && s->isStatic && s->ownerClass && s->ownerClass->isImplicitInstantiation && s->specOrder == 0 && !g.internal;   // its explicit specialisation: one definition, as cl
+            // (of a class nested in one too: row G212, a nested class's was a definition of each unit's; not of a member
+            // class explicitly specialised for an instantiation, whose member the unit defines as an ordinary class's)
+            bool instantiated = false;
+            if (s->isMember && s->isStatic && s->specOrder == 0 && !s->ownDefinition)   // its explicit specialisation: one definition, as cl
+                for (const Symbol* c = s->ownerClass; c && !instantiated; c = c->scope && c->scope->kind == Scope::Class ? c->scope->owner : 0) instantiated = c->isImplicitInstantiation;
+            g.linkOnce = instantiated && !g.internal;
             g.align = isReference(s->type) ? 8 : alignOf(s->type);
             if (s->declAlign > g.align) g.align = s->declAlign;
             bool dynamic = false;
@@ -6862,6 +7107,13 @@ void IrGen::registerMetadata(X86Module& x86, bool msvc)
             else if (staticInit(s, g)) {}   // constants and addresses: static data, as cl emits a constant table
             else if ((isClassType(s->type) || m_semaTypes.unref(s->type)->kind == sema::Type::Array) && !isReference(s->type)) dynamic = s->initCtor != 0 || s->init != 0 || needsDefaultCtor(s->type);   // an array of classes too (`Leaf2 g2[2]`)
             else dynamic = s->init != 0;
+            // an object nothing builds (no initialiser, a class with no constructor to run) whose class has a destructor is
+            // registered with atexit where it would be built, so that it is destroyed after main in its order (3.6.3/1, row
+            // G212: `struct G { ~G(); }; G g;` was never destroyed); a static data member of an instantiation only when
+            // the unit's code names it or an explicit instantiation defines it (14.7.1/1; registerUsedMembers)
+            if (!dynamic && !s->isThread && !isReference(s->type) && needsDtor(s->type)) {
+                if (g.linkOnce && !s->isExplicitInstantiation) m_destroyedMembers.push_back(s); else dynamic = true;
+            }
             // zero-initialised static storage that holds pointers to members: cl writes their null values
             if (!dynamic && !s->init && g.init.empty() && g.data.empty() && !isReference(s->type)) { std::vector<IrDataItem> items; if (nullMemberPointerData(st, items, true)) g.data = items; }
             if (s->isThread) {
@@ -6895,28 +7147,44 @@ void IrGen::registerMetadata(X86Module& x86, bool msvc)
         m_initSymbol->hasBody = true;
         x86.addInitializer(irName(m_initSymbol));
     }
-    std::set<std::string> initNames;
-    for (size_t i = 0; i < m_comdatGlobals.size(); ++i) {
-        // cl's "dynamic initializer for 'Box<int>::made'" (??__E...@@YAXXZ), a COMDAT function whose .CRT$XCU entry is a
-        // COMDAT too; an inline function with a C++ name (its IR name has a parameter list), so that it is a COMDAT
-        Symbol* g = m_comdatGlobals[i];
-        std::string base = g->qualifiedName();
-        for (size_t k = 0; k < base.size(); ++k) if (!nameByte(base[k])) base[k] = '_';
-        // the function's own name is the variable's with every other byte an underscore: two variables whose names
-        // differ in such bytes only get a number (row G138: K<char*>::s and K<char&>::s shared one function name,
-        // so both initialisers were decorated as the first's and the object was not written)
-        std::string unique = base;
-        for (long n = 2; !initNames.insert(unique).second; ++n) unique = base + "_" + numText(n);
-        base = unique;
-        Symbol* f = m_prog.newSymbol(Symbol::Function, "cppparse_init_" + base, m_prog.global);
-        f->type = m_semaTypes.function(m_semaTypes.basic(sema::Type::Void), std::vector<const sema::Type*>(), false, false);
-        f->isInline = true;
-        f->hasBody = true;
-        f->loc = g->loc;
-        m_comdatInits.push_back(f);
-        if (msvc) x86.registerSymbolName(irName(f), msvcMangleDynamicInitializer(*g));
-        x86.addComdatInitializer(irName(f), msvc ? msvcMangleInitializerEntry(*g) : std::string(), g->qualifiedName());
+    for (size_t i = 0; i < m_comdatGlobals.size(); ++i) addComdatInitializer(m_comdatGlobals[i]);
+}
+
+// cl's "dynamic initializer for 'Box<int>::made'" (??__E...@@YAXXZ), a COMDAT function whose .CRT$XCU entry is a
+// COMDAT too; an inline function with a C++ name (its IR name has a parameter list), so that it is a COMDAT
+void IrGen::addComdatInitializer(Symbol* g)
+{
+    std::string base = g->qualifiedName();
+    for (size_t k = 0; k < base.size(); ++k) if (!nameByte(base[k])) base[k] = '_';
+    // the function's own name is the variable's with every other byte an underscore: two variables whose names
+    // differ in such bytes only get a number (row G138: K<char*>::s and K<char&>::s shared one function name,
+    // so both initialisers were decorated as the first's and the object was not written)
+    std::string unique = base;
+    for (long n = 2; !m_initNames.insert(unique).second; ++n) unique = base + "_" + numText(n);
+    base = unique;
+    Symbol* f = m_prog.newSymbol(Symbol::Function, "cppparse_init_" + base, m_prog.global);
+    f->type = m_semaTypes.function(m_semaTypes.basic(sema::Type::Void), std::vector<const sema::Type*>(), false, false);
+    f->isInline = true;
+    f->hasBody = true;
+    f->loc = g->loc;
+    m_comdatInits.push_back(f);
+    if (m_msvcNames) m_x86->registerSymbolName(irName(f), msvcMangleDynamicInitializer(*g));
+    m_x86->addComdatInitializer(irName(f), m_msvcNames ? msvcMangleInitializerEntry(*g) : std::string(), g->qualifiedName());
+}
+
+// the static data members of instantiations that only need their destructor registered and that the code generated so
+// far names: each gets its COMDAT initialiser, which holds the registration; false when there are none left
+bool IrGen::registerUsedMembers()
+{
+    const size_t before = m_comdatGlobals.size();
+    for (size_t i = 0; i < m_destroyedMembers.size(); ++i) {
+        Symbol* s = m_destroyedMembers[i];
+        if (!s || !m_namedStatics.count(s)) continue;
+        m_destroyedMembers[i] = 0;
+        m_comdatGlobals.push_back(s);
+        addComdatInitializer(s);
     }
+    return m_comdatGlobals.size() != before;
 }
 
 // the module initialiser: constructs the globals that need code, in declaration order; then one initialiser per COMDAT
@@ -6939,22 +7207,29 @@ void IrGen::genInitializer()
         emit(make(IrInst::Ret, 0, m_initSymbol->loc.line));
         finishFunction(m_initSymbol->loc.line);
     }
-    for (size_t i = 0; i < m_comdatGlobals.size() && i < m_comdatInits.size(); ++i) {
+    genComdatInitializers();
+}
+
+void IrGen::genComdatInitializers()
+{
+    for (; m_comdatInitsDone < m_comdatInits.size(); ++m_comdatInitsDone) {
+        const size_t i = m_comdatInitsDone;
         Symbol* f = m_comdatInits[i];
         m_out = new IrFunction;
         m_fn = f;
         m_slots.clear(); m_loops.clear(); m_tryStack.clear(); m_tryCount = 0;
         prologue(f);
         m_out->debugName = CvNames::dynamicInitializer(CvFromSema::variableName(m_comdatGlobals[i]));   // as cl names the function
-        initGlobal(m_comdatGlobals[i]);
+        initGlobal(m_comdatGlobals[i], f);
         returnSequence(f->loc.line);
         emit(make(IrInst::Ret, 0, f->loc.line));
         finishFunction(f->loc.line);
     }
 }
 
-// the code that builds one global in an initialiser, and registers its destructor with atexit
-void IrGen::initGlobal(Symbol* g)
+// the code that builds one global in an initialiser, and registers its destructor with atexit (comdatInit: the COMDAT
+// variable's own initialiser function)
+void IrGen::initGlobal(Symbol* g, Symbol* comdatInit)
 {
     const int line = g->loc.line;
     LValue lv; lv.kind = LValue::Global; lv.global = g->qualifiedName(); lv.type = m_semaTypes.unref(g->type);
@@ -6963,7 +7238,7 @@ void IrGen::initGlobal(Symbol* g)
     if (id) initObject(lv, g->type, g, *id, line);
     else constructDefault(g->type, addressOf(lv, line), line);
     endFullExpr(line);
-    if (!isReference(g->type) && needsDtor(g->type)) registerAtExit(lv.global, lv.type, line);
+    if (!isReference(g->type) && needsDtor(g->type)) registerAtExit(lv.global, lv.type, line, comdatInit ? g : 0, comdatInit ? "cppparse_exit_" + comdatInit->name.substr(14) : std::string());   // (after "cppparse_init_")
 }
 
 // a global initialised by constants, string literals and addresses of globals and functions is emitted as static
@@ -6994,6 +7269,44 @@ bool IrGen::staticData(const sema::Type* t, const cxx::Initializer& init, std::v
     // "int u = int();", "float f(1.5f*2);": an arithmetic constant, folded; "char s[] = "x";"
     const bool stringArray = u->kind == sema::Type::Array && init.args.size() == 1 && init.args[0]->kind == cxx::Expr::StringLit;
     return init.args.size() == 1 && (u->kind == sema::Type::Pointer || u->kind == sema::Type::MemberPointer || u->isArithmetic() || stringArray) && constantData(t, init.args[0], out, 0);
+}
+
+// the address a reference of type t holds that x names by a constant (5.19/4): a function, a string literal, an object of
+// static storage of the type referred to; false when the binding needs code (a temporary, another type, a subobject)
+bool IrGen::referenceData(const sema::Type* t, cxx::Expr* x, std::vector<IrDataItem>& out)
+{
+    while (x && x->kind == cxx::Expr::Paren && x->kids.size() == 1) x = x->kids[0];
+    if (!x) return false;
+    const sema::Type* u = m_semaTypes.unqualified(m_semaTypes.unref(t));
+    IrDataItem it;
+    it.size = 8;
+    if (x->kind == cxx::Expr::StringLit) {
+        const sema::Type* lt = m_semaTypes.unref(exprType(x));
+        if (u->kind != sema::Type::Array || lt->kind != sema::Type::Array || u->arraySize != lt->arraySize) return false;
+        it.kind = IrDataItem::String;
+        it.text = x->text;
+        out.push_back(it);
+        return true;
+    }
+    Symbol* s = x->kind == cxx::Expr::Name ? x->semaSym : 0;
+    if (!s) return false;
+    if (s->kind == Symbol::Function) {
+        if (u->kind != sema::Type::Function || (s->ownerClass && !s->isStatic)) return false;
+        refuseIntrinsicAddress(s, s->loc.line);
+        need(s);
+        it.text = irName(s);
+    } else if (s->kind == Symbol::Variable) {
+        if (isReference(s->type) || s->isParam || s->isThread || (s->isMember && !s->isStatic) || m_semaTypes.unqualified(s->type) != u) return false;
+        if (s->isMember && s->isStatic && s->hasConstValue && !s->isDefinition) return false;
+        if (s->isLocal) {
+            std::map<Symbol*, std::string>::const_iterator sn = m_staticNames.find(s);
+            if (!s->isStatic || sn == m_staticNames.end()) return false;
+            it.text = sn->second;
+        } else { nameStatic(s); it.text = s->qualifiedName(); }
+    } else return false;
+    it.kind = IrDataItem::Address;
+    out.push_back(it);
+    return true;
 }
 
 // the bytes of an object of type t initialised by x (0: zero-initialised); false when the initializer needs code
@@ -7071,6 +7384,7 @@ bool IrGen::constantData(const sema::Type* t, cxx::Expr* x, std::vector<IrDataIt
         }
         cxx::Expr* target = x;
         const bool addressOf = x->kind == cxx::Expr::Unary && x->text == "&" && x->kids.size() == 1;
+        if (addressOf && x->semaSym) return false;   // an operator& called (row G174): initialised at run time
         if (addressOf) target = x->kids[0];
         while (target->kind == cxx::Expr::Paren && target->kids.size() == 1) target = target->kids[0];
         Symbol* s = target->kind == cxx::Expr::Name ? target->semaSym : 0;
@@ -7092,7 +7406,7 @@ bool IrGen::constantData(const sema::Type* t, cxx::Expr* x, std::vector<IrDataIt
                 std::map<Symbol*, std::string>::const_iterator sn = m_staticNames.find(s);
                 if (!s->isStatic || sn == m_staticNames.end()) return false;
                 it.text = sn->second;
-            } else it.text = s->qualifiedName();
+            } else { nameStatic(s); it.text = s->qualifiedName(); }
         } else return false;
         it.kind = IrDataItem::Address;
         out.push_back(it);
@@ -7317,13 +7631,13 @@ bool IrGen::aggregateData(const sema::Type* t, const std::vector<cxx::Expr*>* el
     int at = 0;
     for (size_t f = 0; f < c->fields.size(); ++f) {
         Symbol* fld = c->fields[f];
-        if (isReference(fld->type) || fld->offset < at) return false;
+        if (fld->offset < at) return false;
         if (fld->declAst)
             for (size_t k = 0; k < fld->declAst->declarators.size(); ++k)
                 if (fld->declAst->declarators[k].decl && fld->declAst->declarators[k].decl->semaSym == fld && fld->declAst->declarators[k].decl->bitfield) return false;
         zeroData(out, fld->offset - at);
-        if (!constantData(fld->type, f < given ? (*elems)[f] : 0, out, depth + 1)) return false;
-        at = fld->offset + sizeOf(fld->type);
+        if (isReference(fld->type) ? !(f < given && referenceData(fld->type, (*elems)[f], out)) : !constantData(fld->type, f < given ? (*elems)[f] : 0, out, depth + 1)) return false;
+        at = fld->offset + (isReference(fld->type) ? 8 : sizeOf(fld->type));
     }
     if (at > sizeOf(u)) return false;
     zeroData(out, sizeOf(u) - at);
@@ -7343,14 +7657,20 @@ bool IrGen::readOnlyObject(const sema::Type* t) const
 
 // as cl does: once an object with a destructor is built, an internal thunk that destroys it is registered with
 // atexit, so the objects are destroyed after main in the reverse order of their construction
-void IrGen::registerAtExit(const std::string& global, const sema::Type* t, int line)
+void IrGen::registerAtExit(const std::string& global, const sema::Type* t, int line, Symbol* comdat, const std::string& comdatName)
 {
     ExitThunk x;
     // a C++ name ("cppparse_atexit_0()"), so that its address and its definition get the same symbol; internal:
     // a static local of an inline function registers the thunk of the unit that built it
-    x.fn = m_prog.newSymbol(Symbol::Function, "cppparse_atexit_" + numText(static_cast<long>(m_exitThunks.size())), m_prog.global);
+    x.fn = m_prog.newSymbol(Symbol::Function, comdat ? comdatName : "cppparse_atexit_" + numText(static_cast<long>(m_exitThunks.size())), m_prog.global);
     x.fn->type = m_semaTypes.function(m_semaTypes.basic(sema::Type::Void), std::vector<const sema::Type*>(), false, false);
-    x.fn->isStatic = true;
+    // a COMDAT variable's thunk is a COMDAT as its initialiser is, cl's "dynamic atexit destructor for 'Box<int>::made'"
+    // (??__F...@@YAXXZ): in the unit's own code it would keep the variable, and with it the initialiser, in a program
+    // that never uses either (row G212; row G203)
+    if (comdat) {
+        x.fn->isInline = true;
+        if (m_msvcNames) m_x86->registerSymbolName(irName(x.fn), msvcMangleExitDestructor(*comdat));
+    } else x.fn->isStatic = true;
     x.fn->hasBody = true;
     x.fn->loc.line = line;
     x.global = global;

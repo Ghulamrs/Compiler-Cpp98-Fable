@@ -201,7 +201,7 @@ private:
     const sema::Type* argOperandType(const sema::Type* pt, cxx::Expr* a) const;   // the IR type an argument of a parameter of type pt travels as
     bool podForReturn(const sema::Type* t, int depth) const;
     bool copyAssignDeleted(const sema::Type* t, int depth) const;
-    void callSpecial(sema::Symbol* fn, int thisPtr, int argPtr, int line);
+    void callSpecial(sema::Symbol* fn, int thisPtr, int argPtr, int line, const sema::Type* srcType = 0);
     void copyBytes(int dst, int src, int size, int line);
     void bitField(LValue& lv, const sema::Symbol* field) const;   // marks lv as the bit-field field (when it is one)
     int  loadBits(const LValue& lv, const sema::Type* t, int line);
@@ -277,7 +277,11 @@ private:
     void genFunction(sema::Symbol* fn);
     void genImplicit(sema::Symbol* fn);
     void genInitializer();
-    void initGlobal(sema::Symbol* g);
+    void addComdatInitializer(sema::Symbol* g);
+    void genComdatInitializers();
+    bool registerUsedMembers();
+    void nameStatic(sema::Symbol* s) { if (s->isMember) m_namedStatics.insert(s); }
+    void initGlobal(sema::Symbol* g, sema::Symbol* comdatInit = 0);
     bool staticInit(sema::Symbol* var, IrGlobal& g);
     bool staticData(const sema::Type* t, const cxx::Initializer& init, std::vector<IrDataItem>& out);
     bool constantData(const sema::Type* t, cxx::Expr* x, std::vector<IrDataItem>& out, int depth);
@@ -288,7 +292,7 @@ private:
     bool foldableFloating(cxx::Expr* e) const;
     bool aggregateData(const sema::Type* t, const std::vector<cxx::Expr*>* elems, std::vector<IrDataItem>& out, int depth);
     bool readOnlyObject(const sema::Type* t) const;
-    void registerAtExit(const std::string& global, const sema::Type* t, int line);
+    void registerAtExit(const std::string& global, const sema::Type* t, int line, sema::Symbol* comdat = 0, const std::string& comdatName = std::string());
     void genExitThunks();
     void drainQueue();
     void prologue(sema::Symbol* fn);
@@ -345,6 +349,10 @@ private:
     // expressions and statements
     int    value(cxx::Expr* e);
     LValue lvalue(cxx::Expr* e);
+    bool bitFieldValue(const cxx::Expr* e) const;
+    bool referenceData(const sema::Type* t, cxx::Expr* x, std::vector<IrDataItem>& out);
+    void refuseUnresolved(const std::string& what, int line);
+    bool convertedRefCast(cxx::Expr* e) const;
     LValue builtinAssign(cxx::Expr* e, int& result);   // the right operand of = first, the left of op= first (cl)
     void   condition(cxx::Expr* e, int trueBlock, int falseBlock, bool fullExpr = true);
     void   conditionTree(cxx::Expr* e, int trueBlock, int falseBlock, bool fullExpr, bool last, int deferBefore);
@@ -372,8 +380,16 @@ private:
     int    conditionDecl(cxx::Decl* d, const sema::Type*& t, int line, cxx::Expr* chosen = 0);
     void   declLoop(cxx::Stmt* s, int cb, int next, int xb, int line);
     void   initObject(const LValue& lv, const sema::Type* t, sema::Symbol* var, cxx::InitDeclarator& id, int line);
+    void   bindReference(const LValue& lv, const std::string& statics, const sema::Type* t, cxx::Expr* initE, int line);
+    void   destroyAtExit(const std::string& global, const sema::Type* t, int line);
+    void   initDeclaredAggregate(const sema::Type* u, int addr, const std::vector<cxx::Expr*>& elems, const LValue& lv, int line);
     void   abiResult(IrInst& r, int line);
     void   initAggregate(const sema::Type* t, int addr, const std::vector<cxx::Expr*>& elems, bool zeroRest, int line);
+    int  registerPart(const std::string& name, const sema::Type* t, int addr, int line);
+    int  registerElements(const sema::Type* elem, int addr, int& index, int line);
+    void elementsBuilt(int index, long n, int line);
+    bool partCalls(const sema::Type* t, cxx::Expr* x) const;
+    bool holdsReference(const sema::Type* t, int depth) const;
     void   copyLiteral(const sema::Type* u, int addr, cxx::Expr* lit, bool zeroTail, int line);
     bool   coversAll(const sema::Type* t, const std::vector<cxx::Expr*>& elems) const;
     const sema::Type* exprType(cxx::Expr* e) const;
@@ -397,6 +413,16 @@ private:
     sema::Symbol*              m_initSymbol;
     std::vector<sema::Symbol*> m_comdatGlobals;    // COMDAT variables (static data members of template instantiations) with a
     std::vector<sema::Symbol*> m_comdatInits;      // dynamic initialiser, and the COMDAT initialiser function of each
+    size_t                     m_comdatInitsDone;
+    std::string                m_aggregateGlobal;  // the object of static storage initAggregate builds (empty: an automatic one)
+    int                        m_aggregateRefs;    // the temporaries its reference members are bound to, numbered
+    std::vector<int>           m_aggregateParts;   // those with a destructor: their cleanups until it is complete,
+    std::vector<std::pair<std::string, const sema::Type*> > m_aggregateExits;   // and what atexit gets then
+    std::set<std::string>      m_initNames;        // the names of those functions
+    // static data members of class template instantiations that need code only to register their destructor (row G212):
+    // they get their initialiser once the code generated names them (m_namedStatics), 14.7.1/1
+    std::vector<sema::Symbol*> m_destroyedMembers;
+    std::set<sema::Symbol*>    m_namedStatics;     // static data members the generated code or data refers to
     std::vector<ExitThunk>     m_exitThunks;       // destructor thunks registered with atexit; generated after the functions
     std::set<std::string>      m_rttiDone;         // the RTTI globals emitted so far (by IR name)
     size_t                     m_exitThunksDone;

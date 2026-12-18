@@ -653,6 +653,7 @@ std::string msvcMangleVariableSymbol(const sema::Symbol& v) { SemaMangler m; ret
 // cl's dynamic initializer of a COMDAT variable ("void `dynamic initializer for 'Box<int>::made''(void)"), ??__E<the
 // variable's name without its '?'>@@YAXXZ, and the symbol of its .CRT$XCU entry, ??made$initializer$@?$Box@H@@2P6AXXZEA@@3P6AXXZEA
 std::string msvcMangleDynamicInitializer(const sema::Symbol& v) { SemaMangler m; return "??__E" + m.variable(v) + "@@YAXXZ"; }
+std::string msvcMangleExitDestructor(const sema::Symbol& v) { SemaMangler m; return "??__F" + m.variable(v) + "@@YAXXZ"; }
 std::string msvcMangleInitializerEntry(const sema::Symbol& v) { SemaMangler m; return m.initializerEntry(v); }
 std::string msvcMangleStaticLocal(const sema::Symbol& v, const sema::Symbol& fn, long discriminator) { SemaMangler m; return m.staticLocal(v, fn, discriminator); }
 std::string msvcMangleVtableSymbol(const sema::Symbol& c, const std::vector<const sema::Symbol*>& path) { SemaMangler m; return m.vtable(c, path); }

@@ -264,7 +264,8 @@ struct Symbol {
     bool          instantiationFailed;    // such a function whose body has errors: its diagnostics are held back and
                                           // it is never generated; a use of it is an error (14.7.1)
     bool          isExplicitInstantiation; // function named by an explicit instantiation definition (14.7.2): analysed and
-                                          // generated as any function, so that the unit emits its COMDAT for the others
+                                          // generated as any function, so that the unit emits its COMDAT for the others;
+                                          // a static data member such a definition names, alone or with its class
     // 14.7.1/1, /9 (row G134): an ordinary member function of an instantiation is analysed once something uses it
     // (Sema::noteUse sets bodyNeeded); until then its queued body is parked (bodyParked): never analysed for a class
     // nobody calls it for (a body naming L2<L2<A> > instantiated without end when every member was analysed)
@@ -306,6 +307,7 @@ struct Symbol {
     std::vector<cxx::Access> usingAccess;
     bool          friendsUnknown;
     bool          nonPublicBases;         // class: a base class of it, direct or not, is protected or private (11.2)
+    bool          ownDefinition;          // static data member: defined by a declaration of the unit, not by a template's
     bool          isUsed;                 // variable, parameter: referred to by an expression (C4100, C4101, C4189)
     bool          isNoreturn;             // function: __declspec(noreturn)
     bool          isReplaceable;          // function: __declspec(replaceable), its definition is a default another object's replaces
@@ -573,6 +575,8 @@ private:
     void        conditionDeclConversion(cxx::Stmt* s, Scope* in);
     cxx::Expr*  converted(cxx::Expr* e, const Conversion& c, Scope* in);
     void        noteCtor(cxx::Expr* e, const Type* to, Scope* in);   // row G182
+    Symbol*     derivedSourceCtor(cxx::Expr* e, const Type* cls, Scope* in);   // row G195
+    bool        copyConstructorOf(const Symbol* f, const Symbol* cls);
     void        noteCtorArguments(std::vector<cxx::Expr*>& args, size_t firstArg, const Type* ft, Scope* in);
     void        promoteVariadic(std::vector<cxx::Expr*>& args, size_t firstArg, const Type* ft);
     const Type* exprUnary(cxx::Expr* e, Scope* in);
@@ -616,6 +620,10 @@ private:
     int chooseConversionFunction(const std::vector<Symbol*>& cands, const std::vector<Conversion>& convs, bool srcConst, bool& tied);
     Conversion convert(cxx::Expr* from, const Type* to, Scope* in);
     Conversion convertType(const Type* from, bool lvalue, bool nullConstant, const Type* to, Scope* in, bool allowUser);
+    // the template arguments written after a function template's name ("tfn<char>"): bound to its first parameters, and
+    // fixed for the deduction of the others (14.8.1/1, /2); false when they do not fit it
+    bool    bindExplicitArguments(Symbol* tmpl, const std::vector<cxx::TemplateArg>& args, Scope* in, std::map<std::string, const Type*>& bind, std::map<std::string, int64>& ints, std::map<std::string, Symbol*>& members);
+    Symbol* specializationNamed(const cxx::QualifiedName& name, const std::vector<Symbol*>& all, Scope* in);
     Symbol* instantiateFunctionTemplate(Symbol* tmpl, const std::vector<cxx::Expr*>& args, size_t firstArg, Scope* in, const cxx::Loc& loc, const std::vector<cxx::TemplateArg>* explicitArgs = 0);
     Symbol* instantiateBoundFunctionTemplate(Symbol* tmpl, std::map<std::string, const Type*>& bind, std::map<std::string, int64>& ints);
     bool   matchFunctionTemplate(Symbol* tmpl, cxx::Declarator* dcl, const Type* ft, Scope* in, std::map<std::string, const Type*>& bind, std::map<std::string, int64>& ints);
@@ -683,6 +691,7 @@ private:
     bool                       m_strictDeduce;          // partial ordering: a const in the parameter needs a const in the argument
     bool                       m_argDeduce;             // a partial specialisation's pattern against a template argument: the type as it is, top-level qualifiers too
     bool                       m_patternDeduce;         // a partial specialisation's pattern: a class template-id in it may leave the template's defaults out (row G135)
+    bool                       m_directInit;            // a cast's direct-initialisation: a converting constructor before a conversion function (13.3.1.3)
     bool                       m_noConversionTemplates; // conversion function templates are no candidates (a const reference's temporary, row G83)
     int                        m_instantiationDepth;    // class template instantiations nested (cl stops at 1000: C2999)
     int                        m_syntheticCount;        // synthetic classes and values made so far (syntheticScope)

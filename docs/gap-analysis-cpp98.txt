@@ -38,7 +38,7 @@ WHAT IS LEFT
    (Pointers to members convert along non-virtual bases between every pair of inheritance models; the conversions
    through a virtual base that stay S132 are ill-formed in C++98, 4.11/2, and cl's extension: memptr-refused.cpp.)
    Found by the probes and reviews of rows G49 to G52 (2026-11-26 to 30), each reproduced against cl. Refused or not linked: an explicit template argument of a member operator() and a surrogate call
-   function (row G55); a using-declaration that makes a protected member public (row G56); an explicit call `b->operator int()` (row G59); four overloads on the cv of a reference parameter (S106, row G69); function template redeclarations that differ in a
+   function (row G55); a using-declaration that makes a protected member public (row G56); an explicit call `b->operator int()` (row G59); function template redeclarations that differ in a
    parameter's top-level cv are two templates (row G62) and a block-scope redeclaration is decorated by its own
    spelling (row G63), neither links; a default argument that only a later declaration gives (row G64); a class
    template declared, named in a parameter and then defined (S113, row G66). Not cl's tables or names: a static
@@ -58,16 +58,12 @@ WHAT IS LEFT
    Found by the review of row G82: refused: a conversion function to a pointer to member written without a typedef
    (row G89). Found by the review of row G67: wrong code: a volatile object takes a
    conversion function that is not volatile (row G109, after row G42).
-   Found by the review of row G108: wrong code: a by-value operator=(X) is never called by an implicit copy
-   assignment (row G119), an assignment from a volatile object chooses operator=(const V2&) (row G120). Found by the
-   review of row G107: wrong code: an exception from a member's copy in
-   an implicit copy constructor leaves the members already copied undestroyed (row G116), the temporaries of a
-   brace initialiser's elements live until the end of the declaration (row G117).
-   Found by the probes and review of row G101: wrong code: a conditional of an int& and a const int& lvalue
-   bound to a const int& binds a copy (row G130); refused: a virtual conversion function to a reference (row
-   G131). Found by the review of row G103:
-   wrong code: a const int& bound to a bit-field binds its storage unit (row G125), an assignment to a class
-   prvalue by the implicit operator= does nothing (row G127).
+   Found by the
+   review of row G107: wrong code: the temporaries of a brace initialiser's elements live until the end of the
+   declaration (row G117).
+   Found by the probes and review of row G101: refused: a virtual conversion function to a reference (row
+   G131). Found by the review of row G103: wrong code: an assignment to a class prvalue by the implicit operator=
+   does nothing (row G127).
    Found by the review of row G96: wrong code:
    an extern "C" variable named as a register is an internal error (row G115); refused: a namespace member defined
    by its qualified name (row G111), an explicit specialisation of a static data member before the generic
@@ -86,13 +82,41 @@ WHAT IS LEFT
    an argument that is a cast to a class by value and is converted through its conversion function calls it on
    another object (row G168), a volatile object's conversion function is chosen without its cv (row G169);
    refused: a conversion function to a pointer to member written without a typedef (row G171).
-   Found by the review of row G126: wrong code: an implicit copy assignment through a member's operator= that
-   returns a class by value never destroys the result and stops (row G173), a user-declared unary operator& is
-   never considered (row G174).
+   Found by the review of row G218: refused: a reference bound to a temporary of a qualification conversion is ranked
+   as a conversion (S106, row G236), int* const& and int* const volatile& are one decorated name (an internal error,
+   row G239), f(const std::map<K, V>&) deduces nothing (row G240); accepted: a tie of two converting constructors in
+   a copy-initialisation (row G237), of two function templates partial ordering does not order (row G238), a copy of
+   a volatile object of the class (row G241).
+   Found by the tests and review of row G195: wrong code: a base mem-initialiser written as std::string("...") is
+   ignored (row G245), by-value arguments already built are not destroyed when a later one throws (row G246),
+   X x = X(5); calls X(...) beside X(const X&) (row G248); refused: a constructor template chosen inside sizeof is
+   instantiated (row G244), a constructor template does not deduce from a derived class (row G247); accepted: two
+   equally good constructors, or a volatile operand, in the copy-initialisation from a derived class (row G243); as
+   cl, not as 15.3/16: catch (B b) for a thrown D copies by B(const B&) (row G242).
+   Found by the tests and review of row G194: wrong code: a conditional operator of an A and an X converts the X by
+   A(const X&) beside a better X::operator A() (row G249), a cast to A with only an explicit A(const X&) calls
+   X::operator A() (row G250); as C++98, not as cl: a copy-initialisation takes the conversion function, or is
+   ambiguous, where cl takes the constructor (row G251).
+   Found by the review of row G174: wrong code: a non-member operator& for an enumeration operand is not called
+   (row G253); as C++98, not as cl: libcpp takes the address of its elements with a plain & and so calls an
+   element's operator& where cl's library does not (row G252).
+   Found by the review of row G116: wrong code: the stack is unwound before terminate is called for an exception in
+   the copy of a handler's by-value variable, in the table and sjlj models (row G220).
+   Found by the probes and review of row G219: wrong code: int* p = &arr[1]; and a plain reference at namespace scope
+   are set by the unit's initialiser, after what runs before it (row G231), a C-style cast of an overloaded
+   function's name takes the first function (row G234); refused: a reference to a pointer to member constant (row
+   G232); not linked, unlike with cl: a static const member without a definition (row G233); accepted: P p; with a
+   reference member, int& r = b.x; with a bit-field (row G235).
+   Found by the probes of rows G125 and G130: wrong code: an assignment to a conditional one of whose operands is a
+   bit-field writes the storage unit (row G222), a functional cast to a reference type named by a typedef takes the
+   value for the address (row G223); refused: a conditional with a volatile operand as an lvalue (row G221).
+   Found by the probes and review of row G224: refused: a template-id with a leading ::, or of the function template whose body
+   it is in, where no call follows (row G225), B<T>::template s<int> in an expression (row G226), a function
+   template's plain name passed to a deduced parameter (row G227), vt<int, 3> for template <class T, T V> int vt()
+   (row G228), a reference type deduced from a function's parameter (row G230); accepted: the address of a private static member function (row G229).
    Found by the review of row G122: wrong code: a member of a class prvalue reached by .* or a non-constant index
    is not taken for a subobject of the temporary a reference keeps (row G178), a static reference bound to a
-   conditional of two prvalues' members does not keep the chosen temporary (row G179), a reference member of a
-   namespace-scope aggregate binds a copy of a prvalue's member that is never destroyed (row G180).
+   conditional of two prvalues' members does not keep the chosen temporary (row G179).
    Found by the review of row G128: wrong code: a conditional of a class lvalue and a derived class's lvalue is a
    copy (row G183); refused: a reference member bound through a conversion function template (row G184).
    Found by the probes and review of row G170: wrong code: an operator of an enumeration is not called for a value
@@ -102,10 +126,7 @@ WHAT IS LEFT
    G147, G121 and G124 (shipped by lane wrong-code-8): wrong code: a namespace-scope reference bound behind a comma to a
    member of a class prvalue does not keep the temporary (row G192); refused: a pointer to member declarator whose
    class is a template-id, int (C<int>::*pm)() (row G190).
-   Found by the review of row G182: wrong code: a conversion function beside a converting constructor loses to
-   the constructor where cl takes the function (row G194), a constructor that takes a derived class is not chosen
-   for an operand of that class, which is sliced (row G195), the elements of a brace initialiser already built are
-   not destroyed when a later element's constructor throws (row G198), the bool rule of 13.3.3.2/4 is not applied
+   Found by the review of row G182: wrong code: the bool rule of 13.3.3.2/4 is not applied
    to the conversion after a conversion function (row G200, which also refuses f(bool) beside f(const void*) for
    such an operand), an operand that a conversion function converts is passed unconverted in a call through a
    pointer to function (row G201); refused: a conversion through a constructor E(...), a string literal for
@@ -113,15 +134,18 @@ WHAT IS LEFT
    Found by the probes of row G134's review: refused: a class template with a member whose declared type is another
    instantiation of the template, L2<A*> addr() const; (row G202; S148, with row G134's fix as before it).
    Found by the review of row G138: wrong code: an unused static data member of an instantiated class template is
-   initialised and destroyed (row G203); not linked: the static data members of a member class template (row
+   initialised and destroyed when the linker keeps it (/OPT:NOREF; row G203); not linked: the static data members of a member class template (row
    G204); another order than cl's, unspecified: a nested class's static member among a unit's template static
    members (row G205).
    Found by the review of row G124: different from cl: a reference bound to a cast to a reference of a class
    prvalue, const S& r = (const S&)S(10);, does not keep the prvalue (row G209).
-   Found by the probes and review of row G134: wrong code: a namespace-scope object whose class has a destructor and
-   no constructor is never destroyed (row G212); an ill-formed program that does not stop: a body that uses a deeper
+   Found by the probes and review of row G134: an ill-formed program that does not stop: a body that uses a deeper
    instantiation of its own template without end (row G211); refused: a pointer to member template parameter whose
    class is a template parameter (row G213), a member of a member class template defined out of class (row G214).
+   Found by the probes and review of row G212: wrong code: a member class explicitly specialised for one
+   instantiation keeps the template's members (row G217); other than cl, which C++98 leaves open: an object of
+   static storage with a destructor and a brace list of constants is built by the unit's initialiser, after what
+   runs before it (row G216).
    Found by the review of row G187: wrong code: the body of an explicit specialisation sees the namespace-scope
    declarations written after it (row G215).
    Found by the review of row G32's stage 0: wrong code: a global-qualified name or a pointer to member in a
@@ -692,6 +716,57 @@ FIXED SINCE THE PREVIOUS VERSION OF THIS FILE (2026-10-23)
   using-declarations count from where they are written, a friend defined in its class from the namespace's
   declaration of it. A template's instantiation sees what is declared before the point of instantiation, as before
   and as cl. Every line is cl's (sample-front/lookup-order.cpp, test 17, in the three exception models).
+- G212 (2026-12-16): an object of static storage whose class has a destructor and nothing to construct (struct G {
+  ~G(); }; G g;) is destroyed after main, in its place among the unit's objects (3.6.3/1); it never was. A static
+  data member of an instantiation is when the program uses it; one of a class nested in an instantiation is a
+  COMDAT, so two units can include the template. Every line is cl's (sample-front/static-dtor.cpp, test 17, in the
+  three exception models). The rows its probes and review found are under WHAT IS LEFT, 1.
+- G119, G173 (2026-12-16): an implicit copy assignment calls a member's, base's or element's operator=(X) that takes
+  its source by value (12.8/9; the bytes were copied), and gives the class result of one that returns by value a
+  temporary, destroyed after that assignment (it had no place: an access violation). Every line is cl's
+  (sample-front/assign-by-value.cpp, test 17, in the three exception models). The row its review found is under WHAT
+  IS LEFT, 1.
+- G116, G198 (2026-12-16): when a constructor throws partway through an implicit copy constructor, or through the brace
+  initialiser of an aggregate or an array, the bases, members and elements already built are destroyed, newest first
+  (15.2/2); they stayed alive. Every line is cl's (sample-front/partial-build.cpp, test 17, in the three exception
+  models); cl itself leaves a copied array member alive when a later member's copy throws, cppparse does not. The rows
+  its tests and review found are under WHAT IS LEFT, 1.
+- G125, G130 (2026-12-16): a reference to const is bound to a temporary of a bit-field's value, not to the storage
+  unit the field lies in (8.5.3/5), and to the operand a conditional of an int and a const int lvalue chooses, not to
+  a copy (5.16/3, /4); the value of a cast to a reference, int a = static_cast<const int&>(i);, is read through it (it
+  was the address). Every line is cl's (sample-front/ref-bind.cpp, test 17, in the three exception models). The rows
+  their probes found are under WHAT IS LEFT, 1.
+- G224 (2026-12-16): the address of a function template's specialisation named by explicit template arguments,
+  example(tfn<char>); and example(&tfn<int>);, is that function's (14.8.1, 13.4); such a program compiled without a
+  diagnostic and did not link. What the analysis leaves unresolved is an error of the unit now (S128). Every line is
+  cl's (sample-front/fn-template-address.cpp, test 17, in the three exception models). The rows its probes and review found are
+  under WHAT IS LEFT, 1.
+- G219, G180 (2026-12-16): an aggregate's reference member initialised in a brace list, struct P { const int& i; }; P p
+  = { i };, is bound to its initialiser (8.5.1/2, 8.5.3); the value was stored where the address belongs. A temporary
+  it is bound to lives as long as the aggregate (12.2/5); a list that leaves one out is refused (8.5.1/8). Every line
+  is cl's (sample-front/ref-member-aggregate.cpp, test 17, in the three exception models). The rows its probes and
+  review found are under WHAT IS LEFT, 1.
+- G218, G69, G120 (2026-12-17): the cv-qualifiers a reference binding adds count against another reference binding
+  only (13.3.3.2/3): template <class U> int f(U); took a non-const S before int f(const S&);, and a template
+  operator=(U) the copy assignment, which then copied nothing. Two reference bindings are ordered by the cv of the
+  types referred to, volatile and bases included; a const T& binds no volatile lvalue (8.5.3/5); a constructor
+  template is never instantiated to copy its class (12.8/3). Every line is cl's
+  (sample-front/by-value-vs-reference.cpp, test 17, in the three exception models). The rows its review found are
+  under WHAT IS LEFT, 1.
+- G195 (2026-12-17): the copy-initialisation of a class from an object of a class derived from it calls the
+  constructor overload resolution chooses among the converting constructors (8.5/14): B b = d;, an argument by value
+  and return d; call B(const D&) beside B(const B&); they copied the base part. Every line is cl's
+  (sample-front/derived-copy-init.cpp, test 17, in the three exception models). The rows its tests and review found
+  are under WHAT IS LEFT, 1.
+- G194 (2026-12-17): the converting constructors of the target class and the conversion functions of the operand
+  are one candidate set (13.3.1.4, 13.3.1.6): a non-const X::operator A() beats A(const X&) for a non-const x,
+  equally good ones are ambiguous (refused, as cl); a cast still takes the constructor (13.3.1.3). Every line is
+  cl's (sample-front/conversion-candidates.cpp, test 17, in the three exception models); cl differs from C++98 in a
+  copy-initialisation (row G251). The rows its review found are under WHAT IS LEFT, 1.
+- G174 (2026-12-17): a user-declared unary operator& of a complete class, a member or a non-member, is called for
+  &x (5.3.1/4, 13.3.1.2); with none viable, for &C::m and for a class not yet defined, the built-in &. Every line is
+  cl's (sample-front/user-address-of.cpp, test 17, in the three exception models). The rows its review found are
+  under WHAT IS LEFT, 1.
 - G46 (2026-11-26): a covariant override whose result moves has a slot of its own beside the one with the return
   thunk; a class that overrides it again took the first slot only (B's own slot kept B::g: a call through B*
   reached it, and a pure virtual one left the class abstract, S151). It takes every slot that holds the function

@@ -331,7 +331,7 @@ Symbol::Symbol()
       isLocal(false), isMutable(false), init(0), initCtor(0), hasConstValue(false), constValue(0), declAlign(0), isThread(false), bitWidth(-1), bitOffset(0), declSeq(0), defSeq(-1), endSeq(-1), visibleSeq(-1), outerLimit(-1), fromInstantiation(false),
       anonHost(0), anonOf(0), templateAst(0), instantiatedFrom(0), memberArg(0),
       isDependentContext(false), isImplicitInstantiation(false), isLazyInstantiation(false), instantiationFailed(false), isExplicitInstantiation(false), bodyNeeded(false), bodyParked(false), instantiationUsed(false), specOrder(0), isSynthetic(false), isImplicit(false), requiredParams(0), hasUserCtor(false), hasCopyCtor(false), hasDtor(false),
-      hasCopyAssign(false), hasDefaultCtor(false), memberPointerUnspecified(false), defOrder(0), friendsUnknown(false), nonPublicBases(false), isUsed(false), isNoreturn(false), isReplaceable(false) {}
+      hasCopyAssign(false), hasDefaultCtor(false), memberPointerUnspecified(false), defOrder(0), friendsUnknown(false), nonPublicBases(false), ownDefinition(false), isUsed(false), isNoreturn(false), isReplaceable(false) {}
 
 // a function with its parameter types, "t4(int)", "Box::get() const": what a local class is qualified by
 static std::string functionSignature(const Symbol* fn)
@@ -403,7 +403,7 @@ Scope* Program::newScope(Scope::Kind k, Scope* parent, Symbol* owner)
 
 Sema::Sema(TypeTable& types, Program& program)
     : m_types(types), m_prog(program), m_currentFunction(0), m_currentClass(0), m_qualifierTrace(0), m_typeAccess(false), m_delayTypeAccess(false), m_loopDepth(0), m_switchDepth(0), m_depth(0),
-      m_classOrder(0), m_varOrder(0), m_linkageExtern(false), m_bodyOrder(-1), m_initSeq(-1), m_declSeqEnd(0x7FFFFFFF), m_lookupLimit(-1), m_specOrder(0), m_bodySpecOrder(0x7FFFFFFF), m_definingDepth(0), m_hasGoto(false), m_strictDeduce(false), m_argDeduce(false), m_patternDeduce(false), m_noConversionTemplates(false), m_instantiationDepth(0), m_syntheticCount(0), m_instantiationOverflow(false), m_lateMemberDefinition(false), m_externalArena(0) {}
+      m_classOrder(0), m_varOrder(0), m_linkageExtern(false), m_bodyOrder(-1), m_initSeq(-1), m_declSeqEnd(0x7FFFFFFF), m_lookupLimit(-1), m_specOrder(0), m_bodySpecOrder(0x7FFFFFFF), m_definingDepth(0), m_hasGoto(false), m_strictDeduce(false), m_argDeduce(false), m_patternDeduce(false), m_directInit(false), m_noConversionTemplates(false), m_instantiationDepth(0), m_syntheticCount(0), m_instantiationOverflow(false), m_lateMemberDefinition(false), m_externalArena(0) {}
 
 void Sema::queueBody(PendingBody pb)
 {
@@ -1908,8 +1908,12 @@ void Sema::declareSimple(cxx::Decl* d, Scope* in, cxx::Access access)
             Scope* q = scopeForQualifier(dcl->name, in);
             if (q) { std::vector<Symbol*> out; if (q->kind == Scope::Class) lookupMember(q->owner, name, out); for (size_t k = 0; k < out.size() && !var; ++k) if (out[k]->kind == Symbol::Variable) var = out[k]; }
             if (!var) { error(dcl->loc, "S116", "'" + dcl->name.text() + "' is not a static member of its class"); continue; }
-            if (!var->isDefinition) var->defOrder = ++m_varOrder;   // its place among the definitions (row G96)
+            // its place among the definitions (row G96); a member class explicitly specialised for an instantiation: its
+            // own definition's place, not that of the template's, which was declared with the instantiation (row G212)
+            const bool own = in->isNamespaceLike();
+            if (!var->isDefinition || (own && !var->ownDefinition)) var->defOrder = ++m_varOrder;
             var->isDefinition = true;
+            if (own) var->ownDefinition = true;
             if (var->type && var->type->kind == Type::Array && var->type->arraySize < 0 && t->kind == Type::Array) var->type = t;
         } else {
             // "extern int x;" after "int x;" refers to the same variable
@@ -2614,7 +2618,11 @@ void Sema::declareExplicitInstantiation(cxx::Decl* d, Scope* in)
         Scope* q = scopeForQualifier(dcl->name, in);    // a member form: instantiates the class
         if (!q) { error(d->loc, "S111", "unknown scope in the explicit instantiation '" + dcl->name.text() + "'"); return; }
         if (q->kind == Scope::Class && q->owner) {
-            if (!dcl->isFunction()) return;             // a static data member: emitted with its class
+            if (!dcl->isFunction()) {                   // a static data member: emitted with its class
+                const std::vector<Symbol*>* v = q->find(dcl->name.parts.back().ident);
+                if (v) for (size_t k = 0; k < v->size(); ++k) if ((*v)[k]->kind == Symbol::Variable) (*v)[k]->isExplicitInstantiation = true;
+                return;
+            }
             const Type* base = typeOf(inner->spec, q);
             std::vector<Symbol*> params;
             const Type* ft = applyDeclarator(base, *dcl, q, &params);
@@ -2679,7 +2687,8 @@ void Sema::explicitlyInstantiateMembers(Symbol* cls, int depth)
     if (!cls->members || depth > 32) return;
     for (size_t i = 0; i < cls->members->order.size(); ++i) {
         Symbol* m = cls->members->order[i];
-        if (m->kind == Symbol::Function && !m->isImplicit && m->ownerClass == cls) explicitlyInstantiate(m);   // (not a base's a using-declaration names)
+        if (m->kind == Symbol::Variable && m->isStatic && m->ownerClass == cls) m->isExplicitInstantiation = true;
+        else if (m->kind == Symbol::Function && !m->isImplicit && m->ownerClass == cls) explicitlyInstantiate(m);   // (not a base's a using-declaration names)
         else if (m->kind == Symbol::Class && m->isDefinition && m->members && m->members->owner == m && m->scope == cls->members) explicitlyInstantiateMembers(m, depth + 1);
     }
 }

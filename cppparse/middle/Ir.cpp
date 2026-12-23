@@ -45,6 +45,14 @@ bool IrInst::pure() const
     }
 }
 
+bool IrInst::mayTrap() const
+{
+    if (op != Bin || args.size() != 2) return false;
+    const bool isSigned = sub == "sdiv" || sub == "srem";
+    if (!isSigned && sub != "udiv" && sub != "urem") return false;
+    return args[1].kind != IrOperand::Imm || args[1].ival == 0 || (isSigned && args[1].ival == -1);
+}
+
 bool IrInst::readsMemory() const
 {
     return op == LoadLocal || op == LoadGlobal || op == LoadMem;

@@ -76,6 +76,9 @@ struct IrInst {
     int                    line;
     long                   extra;  // offset / element size / vtable slot
     bool                   nothrow;   // a call that cannot throw: a function with C linkage (cl /EHsc), a runtime entry
+    bool                   ownMember; // a load of a member declared in a class whose objects are in no union: no store of a floating-point
+                                      // value changes it (unless the function makes such an address of another one: IrFunction::punsFloat)
+    bool                   isVolatile; // a load or store of a volatile object: done where and as often as the source says
     bool                   variadic;  // a call to a variadic function, or through a pointer of unknown type: a floating-point
                                       // argument also goes to its integer register, where such a callee reads it
     int                    scope;     // -g: the innermost block scope that declares a variable and holds the statement this
@@ -83,9 +86,10 @@ struct IrInst {
                                       // sequence, before the first statement). Set with 'line' and copied with it; no pass
                                       // reads it to decide anything (docs/design-codeview.md 5.4)
 
-    IrInst() : op(Nop), dst(-1), type(0), line(0), extra(0), nothrow(false), variadic(false), scope(0) {}
+    IrInst() : op(Nop), dst(-1), type(0), line(0), extra(0), nothrow(false), ownMember(false), isVolatile(false), variadic(false), scope(0) {}
     bool pure() const;             // result-only, no side effects, no memory read
     bool readsMemory() const;
+    bool mayTrap() const;          // a division or remainder that can fault: its divisor is not a constant, is 0, or is -1 of a signed one
     bool isTerminator() const { return op == Br || op == CondBr || op == Ret || op == Throw || op == Unreachable; }
     bool mayThrow() const { return op == Throw || op == VCall || (op == Call && !nothrow); }
     std::string str() const;
@@ -110,6 +114,8 @@ struct IrLocal {
     bool        isThis;
     bool        nonNull;     // a parameter that always holds a valid address: this, a reference, an object passed by
                              // address, the hidden result pointer (loads through it cannot fault)
+    int         pointee;     // a pointer or reference: the bytes of the object its type names (a class without its virtual
+                             // bases); 0 for another type or an unknown size
     bool        ehFlag;      // a constructed flag: 1 while its object lives, read by the function's unwind handler
     // -g (docs/design-codeview.md 5.4): a variable of the source as a debugger lists it. No pass reads these
     bool        source;      // a parameter or a local the source declares (not one of the compiler's own slots)
@@ -121,7 +127,7 @@ struct IrLocal {
     // what the optimiser did to it, for the places at -O1 and up (5.3): its frame slot is its place only when neither is set
     bool        staleStores; // a pass removed a store to it (IrFunction::removeStore): the slot may hold an older value
     bool        promoted;    // Ssa.cpp made it temporaries: nothing writes the slot (its place: IrFunction::debugTemps, or none)
-    IrLocal() : type(0), size(8), align(8), addressTaken(false), isParam(false), isThis(false), nonNull(false), ehFlag(false),
+    IrLocal() : type(0), size(8), align(8), addressTaken(false), isParam(false), isThis(false), nonNull(false), pointee(0), ehFlag(false),
                 source(false), debugType(0), debugParam(-1), block(0), byAddress(false), staleStores(false), promoted(false) {}
 };
 
@@ -166,6 +172,7 @@ struct IrFunction {
     int                      paramCount;
     bool                     hasThis;
     bool                     hasTry;
+    bool                     punsFloat;  // casts the address of (or a reference to) another object to one of float or double
     bool                     linkOnce;   // inline, template instantiation or implicit member: one copy survives linking (COMDAT)
     bool                     internal;   // internal linkage (a static function, a member of an anonymous namespace): not PUBLIC
     bool                     replaceable; // __declspec(replaceable): a default that another object's definition of the name
@@ -193,7 +200,7 @@ struct IrFunction {
     bool                     keepsFrame; // it calls _AddressOfReturnAddress (TargetIntrinsics): it keeps its frame at every level and
                                          // is never inlined, so [rbp+8] is its own return address
 
-    IrFunction() : fn(0), nextTemp(1), retType(0), paramCount(0), hasThis(false), hasTry(false), linkOnce(false), internal(false), replaceable(false), variadic(false), sourceLine(0), debugType(0), debugInline(false), debugOptimized(false), keepsFrame(false) {}
+    IrFunction() : fn(0), nextTemp(1), retType(0), paramCount(0), hasThis(false), hasTry(false), punsFloat(false), linkOnce(false), internal(false), replaceable(false), variadic(false), sourceLine(0), debugType(0), debugInline(false), debugOptimized(false), keepsFrame(false) {}
     int  newTemp(const Type* t) { tempTypes[nextTemp] = t; return nextTemp++; }
     int  newBlock(const std::string& label);
     // the one way a pass takes a store to a local out of the code (docs/design-codeview.md 5.4, risk 2): the

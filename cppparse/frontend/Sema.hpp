@@ -284,9 +284,11 @@ struct Symbol {
     // needed complete (S166, cl C2752)
     bool          isSynthetic;
     std::vector<Symbol*>     ambiguousSpecs;
+    bool          isBuiltin;              // a built-in operator candidate of 13.6 (Sema::builtinOperator): in no scope, never called or generated
     bool          isImplicit;             // compiler-generated constructor / destructor / assignment
     int           requiredParams;         // function: parameters without default arguments
     bool          hasUserCtor, hasCopyCtor, hasDtor, hasCopyAssign, hasDefaultCtor;   // class: user-declared special members
+    bool          inUnion;                // class: an object of it is (a part of) a member of some union of the unit
     // class: the size of a pointer to member of it was needed while it was incomplete (TypeTable::sizeOf); cl
     // decides the inheritance model there and keeps the unspecified one (data 12, functions 24) once it is defined
     bool          memberPointerUnspecified;
@@ -400,9 +402,11 @@ struct Conversion {
     bool        pointerToVoid;   // an object pointer converted to a (cv) void* (4.10/2), not a null pointer constant
     bool        pointerToBool;   // a pointer or a pointer to member converted to bool (worse than a conversion that is none, 13.3.3.2/4)
     Rank        second;          // UserDefined: the rank of the standard conversion after the user conversion (13.3.3.2/3)
+    bool        secondToBase;    // UserDefined: that standard conversion is to a base (13.3.3.2/4; row G200)
+    bool        secondQualification, secondToVoid;   // and it adds cv-qualifiers only, or is to (cv) void* (row G269)
     Symbol*     function;        // the name of an overloaded function or a function template: the one of the target's type (13.4)
     bool        tied;            // UserDefined to a non-class: another conversion function converts as well (13.3.3/2: ambiguous; row G88 does not diagnose it)
-    Conversion() : rank(None), userFunction(0), target(0), derivedToBase(false), qualification(false), pointerToVoid(false), pointerToBool(false), second(Exact), function(0), tied(false) {}
+    Conversion() : rank(None), userFunction(0), target(0), derivedToBase(false), qualification(false), pointerToVoid(false), pointerToBool(false), second(Exact), secondToBase(false), secondQualification(false), secondToVoid(false), function(0), tied(false) {}
 };
 
 class Sema {
@@ -444,6 +448,7 @@ private:
     Symbol* classTemplateOfQualifier(const cxx::QualifiedName& n, Scope* in);
     void   completeClass(Symbol* cls);          // layout, vtable, implicit members
     void   layoutClass(Symbol* cls);
+    void   markInUnion(const Type* t, int depth);
     Symbol* findClassSymbolForQualifier(const cxx::QualifiedName& n, Scope* from);
     Scope* scopeForQualifier(const cxx::QualifiedName& n, Scope* from);
     Symbol* injectedTemplate(Symbol* s, const cxx::NameComponent& c) const;   // the template an injected name with arguments names
@@ -469,6 +474,7 @@ private:
     // which code generation calls without sema seeing a use, nor a function template's specialisation (made by a use)
     bool   parksBody(const Symbol* fn) const;
     void   noteUse(Symbol* used);           // m_currentFunction (0 at namespace scope) refers to used
+    void   releaseBody(Symbol* fn);         // queues the body m_deferred holds for fn
     // 14.7.3/6. specializationUse: s (a class, a function, a static data member) is needed defined here: in the
     // declaration pass an implicit instantiation is marked used, so that an explicit specialisation declared
     // later is refused (S110, cl C2908); in a body, an explicit specialisation declared after the body is. A
@@ -605,8 +611,21 @@ private:
     // the type a non-type template parameter is bound with in an instantiation: its declared integral type, else int
     const Type* valueParamType(const Symbol* param) const { return param && param->type && param->type->isIntegral() ? m_types.unqualified(param->type) : m_types.basic(Type::Int); }
     Symbol* classOperator(const std::string& op, cxx::Expr* e, const std::vector<cxx::Expr*>& operands, Scope* in, const Type*& result);
-    // explicitArgs: the template arguments written on the call (f<int>(x)), bound before deduction
-    Symbol* resolveOverload(const std::vector<Symbol*>& cands, const std::vector<cxx::Expr*>& args, size_t firstArg, cxx::Expr* thisExpr, Scope* in, const cxx::Loc& loc, const std::string& what, bool report, const std::vector<cxx::TemplateArg>* explicitArgs = 0, const Type* objectType = 0);
+    void    lookupOperatorFunctions(const std::string& name, Scope* from, std::vector<Symbol*>& out);
+    // 13.6: the built-in candidates of an operator for these operands (13.3.1.2/3), per family, from the types the
+    // operands reach (a class operand: its non-template conversion functions' results, 13.3.1.2/7)
+    void    builtinCandidates(const std::string& op, const std::vector<cxx::Expr*>& operands, const std::vector<Symbol*>& nonMembers, std::vector<Symbol*>& out);
+    void    reachableTypes(cxx::Expr* operand, std::vector<const Type*>& out);
+    void    lvalueReachableTypes(cxx::Expr* operand, std::vector<const Type*>& out);
+    Symbol* builtinOperator(const std::string& op, const Type* result, const std::vector<const Type*>& params);   // 13.3.1.2/3: the non-member candidates of ordinary lookup
+    // explicitArgs: the template arguments written on the call (f<int>(x)), bound before deduction; report: which
+    // failures are errors, no viable function (S107) and an ambiguous best one (S106; row G188), or neither (a probe)
+    enum { ReportNone = 0, ReportNoViable = 1, ReportAmbiguous = 2, ReportAll = 3 };
+    Symbol* resolveOverload(const std::vector<Symbol*>& cands, const std::vector<cxx::Expr*>& args, size_t firstArg, cxx::Expr* thisExpr, Scope* in, const cxx::Loc& loc, const std::string& what, int report, const std::vector<cxx::TemplateArg>* explicitArgs = 0, const Type* objectType = 0, bool operands = false);
+    Conversion implicitObject(cxx::Expr* object, Symbol* f);   // an operator's first operand to a member's implied object parameter
+    // 13.3.3/1: < 0 f is the better candidate, > 0 g, 0 neither (argument conversions in order, the object's exact
+    // binding, then non-template and more specialised template)
+    int compareCandidates(Symbol* f, const std::vector<Conversion>& fc, bool fx, Symbol* g, const std::vector<Conversion>& gc, bool gx);
     // the type of a data member named alone in a member function, this->m (const in a const member function)
     const Type* implicitMemberType(const Symbol* s);
     // the conversion functions of a class and of its bases that are not hidden, the class's own first (row G58)
@@ -692,6 +711,7 @@ private:
     bool                       m_argDeduce;             // a partial specialisation's pattern against a template argument: the type as it is, top-level qualifiers too
     bool                       m_patternDeduce;         // a partial specialisation's pattern: a class template-id in it may leave the template's defaults out (row G135)
     bool                       m_directInit;            // a cast's direct-initialisation: a converting constructor before a conversion function (13.3.1.3)
+    bool                       m_deferBodies;           // a specialisation's body goes to m_deferred, not to the queue (resolveOverload's operands)
     bool                       m_noConversionTemplates; // conversion function templates are no candidates (a const reference's temporary, row G83)
     int                        m_instantiationDepth;    // class template instantiations nested (cl stops at 1000: C2999)
     int                        m_syntheticCount;        // synthetic classes and values made so far (syntheticScope)
@@ -702,6 +722,8 @@ private:
     std::map<Symbol*, std::set<Symbol*> > m_uses;          // function (0: namespace scope) -> functions it refers to
     std::set<Symbol*>                     m_lazyMembers;   // members analysed tentatively
     std::map<Symbol*, PendingBody>        m_parked;        // their bodies not needed yet (Symbol::bodyParked; row G134)
+    std::map<std::string, Symbol*>        m_builtins;      // the built-in operator candidates made, by signature (owned)
+    std::map<Symbol*, PendingBody>        m_deferred;      // specialisations made for an operator's candidates, not used yet (releaseBody)
     std::map<Symbol*, std::vector<Diag> > m_held;          // their held-back diagnostics
     // nodes sema adds to the tree (instantiation copies, conversion wrappers) live in the translation
     // unit's arena when one is given, so they outlive this object; m_cloneArena is the fallback

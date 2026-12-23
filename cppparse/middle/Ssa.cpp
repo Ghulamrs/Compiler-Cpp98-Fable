@@ -290,7 +290,8 @@ void toSsa(IrFunction& f, SsaStats& stats)
 int simplifyPhis(IrFunction& f)
 {
     int changes = 0;
-    for (size_t b = 0; b < f.blocks.size(); ++b)
+    for (size_t b = 0; b < f.blocks.size(); ++b) {
+        const int before = changes;
         for (size_t i = 0; i < f.blocks[b].insts.size(); ++i) {
             IrInst& in = f.blocks[b].insts[i];
             if (in.op != IrInst::Phi) continue;
@@ -311,6 +312,14 @@ int simplifyPhis(IrFunction& f)
             in = n;
             ++changes;
         }
+        if (changes == before) continue;
+        // the phis stay at the block's start: what walks them (simplifyCfg, the renamer) stops at the first other
+        // instruction, and a phi behind one kept the number of a predecessor that was merged away
+        std::vector<IrInst> phis, rest;
+        for (size_t i = 0; i < f.blocks[b].insts.size(); ++i) (f.blocks[b].insts[i].op == IrInst::Phi ? phis : rest).push_back(f.blocks[b].insts[i]);
+        phis.insert(phis.end(), rest.begin(), rest.end());
+        f.blocks[b].insts.swap(phis);
+    }
     return changes;
 }
 

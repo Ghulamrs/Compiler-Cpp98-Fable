@@ -1242,6 +1242,7 @@ IrInst IrGen::make(IrInst::Op op, const sema::Type* type, int line)
     IrInst in;
     in.op = op;
     in.type = type ? oldType(type) : 0;
+    in.isVolatile = type && type->isVolatile;
     in.line = line;
     in.scope = m_debugScope;
     return in;
@@ -1329,6 +1330,10 @@ int IrGen::newLocal(const std::string& name, const sema::Type* t, bool addressTa
     l.align = isReference(t) ? 8 : alignOf(t);
     if (l.size <= 0) l.size = 8;
     if (l.align <= 0) l.align = 8;
+    if (t && (isReference(t) || t->kind == sema::Type::Pointer) && t->inner && t->inner->kind != sema::Type::Function && t->inner->kind != sema::Type::Void) {
+        const sema::Type* to = t->inner;
+        l.pointee = to->kind == sema::Type::Class ? (to->decl && to->decl->layoutDone ? to->decl->nvSize : 0) : sizeOf(to);
+    }
     l.addressTaken = addressTaken || (t && t->isVolatile);   // a volatile object is read and written every time, like one whose address is taken
     m_out->locals.push_back(l);
     return static_cast<int>(m_out->locals.size() - 1);
@@ -1351,6 +1356,29 @@ int IrGen::addressOf(const LValue& lv, int line)
     return lv.addr;
 }
 
+// a union cannot hold an object of a class with a constructor, destructor or copy of its own (9.5/1), and where cl and
+// cppparse allow it Sema marks the class; a class without them may be a union's member in another unit
+bool IrGen::ownMember(const Symbol* field) const
+{
+    const Symbol* cls = field->ownerClass;
+    if (!cls || cls->isUnion || cls->inUnion || field->anonHost || field->anonOf || cls->name.empty()) return false;
+    return cls->hasUserCtor || cls->hasDtor || cls->hasCopyCtor || cls->hasCopyAssign || cls->isPolymorphic || needsDtor(cls->type) || needsCopyCtor(cls->type);
+}
+
+void IrGen::notePun(cxx::Expr* cast)
+{
+    if (cast->kids.size() != 1 || cast->semaSym) return;
+    const sema::Type* to = exprType(cast);
+    const sema::Type* from = exprType(cast->kids[0]);
+    if (isReference(to)) { to = to->inner; from = m_semaTypes.unref(from); }
+    else {
+        from = m_semaTypes.decay(from);
+        if (to->kind != sema::Type::Pointer || !from || from->kind != sema::Type::Pointer) return;
+        to = to->inner; from = from->inner;
+    }
+    if (to && from && to->isFloating() && !from->isFloating() && from->kind != sema::Type::Void) m_out->punsFloat = true;
+}
+
 int IrGen::load(const LValue& lv, const sema::Type* t, int line)
 {
     const sema::Type* u = m_semaTypes.unref(t);
@@ -1361,7 +1389,7 @@ int IrGen::load(const LValue& lv, const sema::Type* t, int line)
     if (lv.bitWidth > 0 && lv.kind == LValue::Mem) return loadBits(lv, u, line);
     if (lv.kind == LValue::Local) { IrInst in = make(IrInst::LoadLocal, u, line); in.args.push_back(IrOperand::local(lv.local, oldType(u))); return emit(in); }
     if (lv.kind == LValue::Global) { IrInst in = make(IrInst::LoadGlobal, u, line); in.args.push_back(IrOperand::global(lv.global, oldType(u))); return emit(in); }
-    if (lv.kind == LValue::Mem) { IrInst in = make(IrInst::LoadMem, u, line); in.args.push_back(IrOperand::temp(lv.addr, oldType(m_semaTypes.pointer(u)))); return emit(in); }
+    if (lv.kind == LValue::Mem) { IrInst in = make(IrInst::LoadMem, u, line); in.ownMember = lv.ownMember; in.args.push_back(IrOperand::temp(lv.addr, oldType(m_semaTypes.pointer(u)))); return emit(in); }
     return constant(0, u, line);
 }
 
@@ -1425,23 +1453,40 @@ int IrGen::loadBits(const LValue& lv, const sema::Type* t, int line)
 {
     const sema::Type* u = m_semaTypes.unqualified(m_semaTypes.unref(t));
     const sema::Type* unit = m_semaTypes.basic(unitKind(sizeOf(u)));
+    const sema::Type* wu = m_semaTypes.basic(sizeOf(u) == 8 ? sema::Type::ULongLong : sema::Type::UInt);
+    IrInst in = make(IrInst::LoadMem, unit, line);
+    in.isVolatile = m_semaTypes.unref(t)->isVolatile;   // the unit's own type does not say it
+    in.args.push_back(IrOperand::temp(lv.addr, oldType(m_semaTypes.pointer(unit))));
+    return fieldValue(convert(emit(in), unit, wu, line), lv.bitOffset, lv.bitWidth, u, line);
+}
+
+// 'width' bits of an unsigned 32- or 64-bit value from bit 'offset' on, as a value of the bit-field's type
+int IrGen::fieldValue(int x, int offset, int width, const sema::Type* u, int line)
+{
     const int bits = sizeOf(u) == 8 ? 64 : 32;
     const sema::Type* wu = m_semaTypes.basic(bits == 64 ? sema::Type::ULongLong : sema::Type::UInt);
     const sema::Type* ws = m_semaTypes.basic(bits == 64 ? sema::Type::LongLong : sema::Type::Int);
-    IrInst in = make(IrInst::LoadMem, unit, line);
-    in.args.push_back(IrOperand::temp(lv.addr, oldType(m_semaTypes.pointer(unit))));
-    int x = convert(emit(in), unit, wu, line);
     if (!unsignedInt(u)) {
         // signed: the field's top bit to the top, then an arithmetic shift down
         x = convert(x, wu, ws, line);
-        const int up = bits - lv.bitOffset - lv.bitWidth;
+        const int up = bits - offset - width;
         if (up > 0) x = binary("<<", x, ws, constant(up, ws, line), ws, ws, line);
-        if (lv.bitWidth < bits) x = binary(">>", x, ws, constant(bits - lv.bitWidth, ws, line), ws, ws, line);
+        if (width < bits) x = binary(">>", x, ws, constant(bits - width, ws, line), ws, ws, line);
         return convert(x, ws, u, line);
     }
-    if (lv.bitOffset > 0) x = binary(">>", x, wu, constant(lv.bitOffset, wu, line), wu, wu, line);
-    if (lv.bitWidth < bits) x = binary("&", x, wu, bitConstant((static_cast<uint64>(1) << lv.bitWidth) - 1, wu, line), wu, wu, line);
+    if (offset > 0) x = binary(">>", x, wu, constant(offset, wu, line), wu, wu, line);
+    if (width < bits) x = binary("&", x, wu, bitConstant((static_cast<uint64>(1) << width) - 1, wu, line), wu, wu, line);
     return convert(x, wu, u, line);
+}
+
+// the value of an assignment or of ++x: what was stored, which a bit-field holds cut to its width. A volatile one is not
+// read again for it, as cl does not
+int IrGen::assignedValue(const LValue& lv, int temp, const sema::Type* t, int line)
+{
+    if (lv.bitWidth <= 0) return temp;
+    if (!m_semaTypes.unref(t)->isVolatile) return load(lv, t, line);
+    const sema::Type* u = m_semaTypes.unqualified(m_semaTypes.unref(t));
+    return fieldValue(convert(temp, u, m_semaTypes.basic(sizeOf(u) == 8 ? sema::Type::ULongLong : sema::Type::UInt), line), 0, lv.bitWidth, u, line);
 }
 
 void IrGen::storeBits(const LValue& lv, int temp, const sema::Type* t, int line)
@@ -1453,7 +1498,9 @@ void IrGen::storeBits(const LValue& lv, int temp, const sema::Type* t, int line)
     const uint64 all = bits == 64 ? uint64Max : 0xFFFFFFFFu;
     const uint64 field = (lv.bitWidth >= 64 ? all : ((static_cast<uint64>(1) << lv.bitWidth) - 1) << lv.bitOffset) & all;
     const sema::Type* pu = m_semaTypes.pointer(unit);
+    const bool isVolatile = m_semaTypes.unref(t)->isVolatile;
     IrInst ld = make(IrInst::LoadMem, unit, line);
+    ld.isVolatile = isVolatile;
     ld.args.push_back(IrOperand::temp(lv.addr, oldType(pu)));
     int old = binary("&", convert(emit(ld), unit, wu, line), wu, bitConstant(~field & all, wu, line), wu, wu, line);
     int v = convert(temp, u, wu, line);
@@ -1461,6 +1508,7 @@ void IrGen::storeBits(const LValue& lv, int temp, const sema::Type* t, int line)
     v = binary("&", v, wu, bitConstant(field, wu, line), wu, wu, line);
     int merged = convert(binary("|", old, wu, v, wu, wu, line), wu, unit, line);
     IrInst st = make(IrInst::StoreMem, unit, line);
+    st.isVolatile = isVolatile;
     st.args.push_back(IrOperand::temp(lv.addr, oldType(pu)));
     st.args.push_back(IrOperand::temp(merged, oldType(unit)));
     emit(st);
@@ -1741,7 +1789,7 @@ IrGen::LValue IrGen::lvalue(cxx::Expr* e)
             in.extra = off;
             in.args.push_back(IrOperand::temp(self, m_out->locals[static_cast<size_t>(m_thisSlot)].type));
             if (isReference(s->type)) { IrInst ld = make(IrInst::LoadMem, m_semaTypes.pointer(s->type->inner), line); ld.args.push_back(IrOperand::temp(emit(in), oldType(m_semaTypes.pointer(s->type)))); lv.kind = LValue::Mem; lv.addr = emit(ld); lv.type = s->type->inner; return lv; }
-            lv.kind = LValue::Mem; lv.addr = emit(in);
+            lv.kind = LValue::Mem; lv.addr = emit(in); lv.ownMember = ownMember(s);
             bitField(lv, s);
             return lv;
         }
@@ -1799,6 +1847,7 @@ IrGen::LValue IrGen::lvalue(cxx::Expr* e)
         in.args.push_back(IrOperand::temp(base, oldType(m_semaTypes.pointer(objT))));
         lv.kind = LValue::Mem; lv.addr = emit(in);
         if (isReference(s->type)) { IrInst ld = make(IrInst::LoadMem, m_semaTypes.pointer(s->type->inner), line); ld.args.push_back(IrOperand::temp(lv.addr, oldType(m_semaTypes.pointer(s->type)))); lv.addr = emit(ld); lv.type = s->type->inner; }
+        else lv.ownMember = ownMember(s);
         bitField(lv, s);
         return lv;
     }
@@ -1830,6 +1879,7 @@ IrGen::LValue IrGen::lvalue(cxx::Expr* e)
     case cxx::Expr::Paren: return lvalue(e->kids[0]);
     case cxx::Expr::Typeid: lv.kind = LValue::Mem; lv.addr = typeidAddress(e, line); return lv;
     case cxx::Expr::Cast: case cxx::Expr::NamedCast:
+        notePun(e);
         if (e->kind == cxx::Expr::NamedCast && e->text == "dynamic_cast" && isReference(exprType(e))) { int r = -1; if (dynamicCast(e, line, r)) { lv.kind = LValue::Mem; lv.addr = r; return lv; } }
         if (!e->kids.empty() && e->semaLvalue && e->semaSym && e->semaSym->kind == Symbol::Function && e->semaSym->isConversion &&
             e->semaSym->type && e->semaSym->type->kind == sema::Type::Function && isReference(e->semaSym->type->inner) &&
@@ -3913,6 +3963,7 @@ int IrGen::value(cxx::Expr* e)
     }
     case cxx::Expr::Cast: case cxx::Expr::NamedCast: {
         if (e->kids.empty()) return constant(0, t, line);
+        notePun(e);
         if (e->kind == cxx::Expr::NamedCast && e->text == "dynamic_cast") { int r = -1; if (dynamicCast(e, line, r)) return r; }
         if (e->semaSym && e->semaSym->kind == Symbol::Function && e->semaSym->isConversion) return conversionCall(e, line);
         if (e->semaSym && e->semaSym->kind == Symbol::Function && e->semaSym->isConstructor) {
@@ -3952,7 +4003,7 @@ int IrGen::value(cxx::Expr* e)
             int cur = load(lv, ot, line);
             int nv = incremented(cur, ot, op == "++", line);
             store(lv, nv, ot, line);
-            return lv.bitWidth > 0 ? load(lv, ot, line) : nv;     // a bit-field holds the value cut to its width
+            return assignedValue(lv, nv, ot, line);
         }
         int v = value(e->kids[0]);
         const sema::Type* ot = m_semaTypes.decay(exprType(e->kids[0]));
@@ -4025,7 +4076,7 @@ int IrGen::value(cxx::Expr* e)
         int rv = -1;
         LValue lv = builtinAssign(e, rv);
         if (lv.kind == LValue::None) return constant(0, t, line);
-        return lv.bitWidth > 0 ? load(lv, lv.type, line) : rv;         // a bit-field holds the value cut to its width
+        return assignedValue(lv, rv, lv.type, line);
     }
     case cxx::Expr::Cond: {
         const sema::Type* ct = m_semaTypes.unqualified(t);

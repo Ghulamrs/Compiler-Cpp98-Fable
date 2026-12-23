@@ -85,7 +85,8 @@ private:
         const sema::Type* type;      // the object's sema type (unreferenced)
         int         bitWidth;        // a bit-field (Mem only): its width (0: not a bit-field) and first bit in the unit at addr
         int         bitOffset;
-        LValue() : kind(None), local(-1), addr(-1), type(0), bitWidth(0), bitOffset(0) {}
+        bool        ownMember;       // a member no union shares its bytes with (IrInst::ownMember)
+        LValue() : kind(None), local(-1), addr(-1), type(0), bitWidth(0), bitOffset(0), ownMember(false) {}
     };
     struct LoopTargets { int breakBlock, continueBlock; size_t tryDepth, cleanupDepth; };
     struct Cleanup {
@@ -203,8 +204,12 @@ private:
     bool copyAssignDeleted(const sema::Type* t, int depth) const;
     void callSpecial(sema::Symbol* fn, int thisPtr, int argPtr, int line, const sema::Type* srcType = 0);
     void copyBytes(int dst, int src, int size, int line);
+    bool ownMember(const sema::Symbol* field) const;   // whether IrInst::ownMember holds for a load of the member
+    void notePun(cxx::Expr* cast);                      // sets IrFunction::punsFloat for a cast that makes one
     void bitField(LValue& lv, const sema::Symbol* field) const;   // marks lv as the bit-field field (when it is one)
     int  loadBits(const LValue& lv, const sema::Type* t, int line);
+    int  fieldValue(int bits, int offset, int width, const sema::Type* u, int line);
+    int  assignedValue(const LValue& lv, int temp, const sema::Type* t, int line);
     void storeBits(const LValue& lv, int temp, const sema::Type* t, int line);
     int  bitConstant(uint64 v, const sema::Type* t, int line);
     // srcType: the type of the object copied, whose cv chooses between the copy constructors (row G68); 0: the first

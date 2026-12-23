@@ -4,7 +4,15 @@
 $Sandbox = Split-Path $PSScriptRoot -Parent
 $Src     = Split-Path $Sandbox -Parent
 $Exe     = "$Sandbox\cppparse.exe"
-$VsRoot  = "D:\Microsoft Visual Studio 2026"
+# Visual Studio: the newest instance with the C++ x64 tools that vswhere (the installer's) finds; the old fixed folder
+# only when there is no vswhere (2026-12-18: Visual Studio 2026 18.12 removed, 18.13 installed in another folder)
+# $VsVersion: the Visual Studio versions the reference may come from, as vswhere's -version range (the pin)
+$VsVersion = "[18.0,19.0)"
+$VsRoot  = ""
+$VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $VsWhere) { $VsRoot = "$(& $VsWhere -latest -products * -version $VsVersion -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)".Trim() }
+elseif (Test-Path "D:\Microsoft Visual Studio 2026\VC\Tools\MSVC") { $VsRoot = "D:\Microsoft Visual Studio 2026" }
+if ($VsRoot -eq "" -or -not (Test-Path "$VsRoot\VC\Tools\MSVC")) { throw "no Visual Studio $VsVersion with the C++ x64 tools (vswhere finds none)" }
 # the reference toolset is the one Visual Studio defaults to (VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt:
 # the newest release toolset), not the folder with the highest number: Visual Studio 18.12 (2026-12-11) installs the
 # preview toolset 14.53 beside 14.52, and cl 19.53 places a trailing empty base class otherwise than cl 19.52 (row
@@ -15,9 +23,22 @@ if (Test-Path $MsvcDefault) { $MsvcVer = "$(Get-Content $MsvcDefault -TotalCount
 if ($MsvcVer -eq "" -or -not (Test-Path "$VsRoot\VC\Tools\MSVC\$MsvcVer\bin\Hostx64\x64\cl.exe")) {
     $MsvcVer = (Get-ChildItem "$VsRoot\VC\Tools\MSVC" | Where-Object { Test-Path "$($_.FullName)\bin\Hostx64\x64\cl.exe" } | Sort-Object Name | Select-Object -Last 1).Name
 }
+# $MsvcPin: a toolset folder named explicitly (the pin), taken over Visual Studio's default when it is not "": the
+# reference compiler is cl 19.44.35230 (v143, toolset 14.44.35207) from release 6.1.53 on, the user's choice of
+# 2026-12-18; Visual Studio 18.13's default is 14.52.37025 (cl 19.52.37032)
+$MsvcPin = "14.44.35207"
+if ($MsvcPin -ne "") {
+    if (-not (Test-Path "$VsRoot\VC\Tools\MSVC\$MsvcPin\bin\Hostx64\x64\cl.exe")) { throw "the pinned toolset $MsvcPin is not in $VsRoot" }
+    $MsvcVer = $MsvcPin
+}
 $Msvc    = "$VsRoot\VC\Tools\MSVC\$MsvcVer"
 $SdkRoot = "C:\Program Files (x86)\Windows Kits\10"
-$SdkVer  = (Get-ChildItem "$SdkRoot\Include" | Sort-Object Name | Select-Object -Last 1).Name
+# $SdkPin: a Windows SDK version named explicitly (the pin); "" takes the newest with the UCRT. 10.0.26100.0, the
+# reference SDK before 6.1.53 (10.0.28000.0 is installed too, unused)
+$SdkPin  = "10.0.26100.0"
+$SdkVer  = $SdkPin
+if ($SdkVer -eq "") { $SdkVer = (Get-ChildItem "$SdkRoot\Include" -ErrorAction SilentlyContinue | Where-Object { Test-Path "$($_.FullName)\ucrt" } | Sort-Object Name | Select-Object -Last 1).Name }
+if (-not $SdkVer -or -not (Test-Path "$SdkRoot\Include\$SdkVer\ucrt")) { throw "no Windows SDK $SdkPin with the UCRT under $SdkRoot\Include" }
 $env:PATH    = "$Msvc\bin\Hostx64\x64;$env:PATH"
 $env:INCLUDE = "$Msvc\include;$SdkRoot\Include\$SdkVer\ucrt;$SdkRoot\Include\$SdkVer\um;$SdkRoot\Include\$SdkVer\shared"
 $env:LIB     = "$Msvc\lib\x64;$SdkRoot\Lib\$SdkVer\ucrt\x64;$SdkRoot\Lib\$SdkVer\um\x64"
@@ -33,6 +54,17 @@ $link = "$Msvc\bin\Hostx64\x64\link.exe"
 New-Item -ItemType Directory -Force "$Sandbox\out\tmp" | Out-Null
 $env:TMP  = "$Sandbox\out\tmp"
 $env:TEMP = "$Sandbox\out\tmp"
+# The error mode of this PowerShell, which every program it starts inherits: "no fault dialog" is added
+# (SetErrorMode, SEM_NOGPFAULTERRORBOX). A test program that ends by abort() (cl's runtime: a fast fail, exit code
+# 0xC0000409), as 64 programs of eh.ps1 do on purpose, then ends at once with the same exit code. Without it Windows
+# Error Reporting handles each such end first: 3 to 7 seconds each on the reference machine, 20 where it cannot reach
+# its server (release 6.1.60's first gate: eh.ps1 in 1,552 s in place of 370). PowerShell resets the mode when it
+# starts, so no script can hand it to another: each sets it here. $ErrorModeBefore: what it was
+if (-not ("Cppparse.ErrorMode" -as [type])) {
+    Add-Type -Namespace Cppparse -Name ErrorMode -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode); [DllImport("kernel32.dll")] public static extern uint GetErrorMode();'
+}
+$ErrorModeBefore = [Cppparse.ErrorMode]::GetErrorMode()
+$null = [Cppparse.ErrorMode]::SetErrorMode($ErrorModeBefore -bor 3)
 
 # GRIDE's tools (docs\design-selfhost.md, 4.6): the folder that holds link.exe and lib\x86_64-windows, GRIDE's runtime.
 # It is looked for in this order, and the first place that names one counts:

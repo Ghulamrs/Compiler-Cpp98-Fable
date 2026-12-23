@@ -330,8 +330,8 @@ Symbol::Symbol()
       definition(0), declAst(0), body(0), vtableSlot(-1), thisAdjust(0), vfptrOffset(0), vfptrVbase(0), overrides(0), ownerClass(0), offset(0), index(0), isMember(false), isParam(false), declaredArray(false),
       isLocal(false), isMutable(false), init(0), initCtor(0), hasConstValue(false), constValue(0), declAlign(0), isThread(false), bitWidth(-1), bitOffset(0), declSeq(0), defSeq(-1), endSeq(-1), visibleSeq(-1), outerLimit(-1), fromInstantiation(false),
       anonHost(0), anonOf(0), templateAst(0), instantiatedFrom(0), memberArg(0),
-      isDependentContext(false), isImplicitInstantiation(false), isLazyInstantiation(false), instantiationFailed(false), isExplicitInstantiation(false), bodyNeeded(false), bodyParked(false), instantiationUsed(false), specOrder(0), isSynthetic(false), isImplicit(false), requiredParams(0), hasUserCtor(false), hasCopyCtor(false), hasDtor(false),
-      hasCopyAssign(false), hasDefaultCtor(false), memberPointerUnspecified(false), defOrder(0), friendsUnknown(false), nonPublicBases(false), ownDefinition(false), isUsed(false), isNoreturn(false), isReplaceable(false) {}
+      isDependentContext(false), isImplicitInstantiation(false), isLazyInstantiation(false), instantiationFailed(false), isExplicitInstantiation(false), bodyNeeded(false), bodyParked(false), instantiationUsed(false), specOrder(0), isSynthetic(false), isBuiltin(false), isImplicit(false), requiredParams(0), hasUserCtor(false), hasCopyCtor(false), hasDtor(false),
+      hasCopyAssign(false), hasDefaultCtor(false), inUnion(false), memberPointerUnspecified(false), defOrder(0), friendsUnknown(false), nonPublicBases(false), ownDefinition(false), isUsed(false), isNoreturn(false), isReplaceable(false) {}
 
 // a function with its parameter types, "t4(int)", "Box::get() const": what a local class is qualified by
 static std::string functionSignature(const Symbol* fn)
@@ -403,7 +403,7 @@ Scope* Program::newScope(Scope::Kind k, Scope* parent, Symbol* owner)
 
 Sema::Sema(TypeTable& types, Program& program)
     : m_types(types), m_prog(program), m_currentFunction(0), m_currentClass(0), m_qualifierTrace(0), m_typeAccess(false), m_delayTypeAccess(false), m_loopDepth(0), m_switchDepth(0), m_depth(0),
-      m_classOrder(0), m_varOrder(0), m_linkageExtern(false), m_bodyOrder(-1), m_initSeq(-1), m_declSeqEnd(0x7FFFFFFF), m_lookupLimit(-1), m_specOrder(0), m_bodySpecOrder(0x7FFFFFFF), m_definingDepth(0), m_hasGoto(false), m_strictDeduce(false), m_argDeduce(false), m_patternDeduce(false), m_directInit(false), m_noConversionTemplates(false), m_instantiationDepth(0), m_syntheticCount(0), m_instantiationOverflow(false), m_lateMemberDefinition(false), m_externalArena(0) {}
+      m_classOrder(0), m_varOrder(0), m_linkageExtern(false), m_bodyOrder(-1), m_initSeq(-1), m_declSeqEnd(0x7FFFFFFF), m_lookupLimit(-1), m_specOrder(0), m_bodySpecOrder(0x7FFFFFFF), m_definingDepth(0), m_hasGoto(false), m_strictDeduce(false), m_argDeduce(false), m_patternDeduce(false), m_directInit(false), m_deferBodies(false), m_noConversionTemplates(false), m_instantiationDepth(0), m_syntheticCount(0), m_instantiationOverflow(false), m_lateMemberDefinition(false), m_externalArena(0) {}
 
 void Sema::queueBody(PendingBody pb)
 {
@@ -521,6 +521,7 @@ void Sema::memberPointerSizeUse(const Type* t)
 
 Sema::~Sema()
 {
+    for (std::map<std::string, Symbol*>::iterator b = m_builtins.begin(); b != m_builtins.end(); ++b) delete b->second;
     for (size_t i = 0; i < m_ownedDecls.size(); ++i) delete m_ownedDecls[i];
     for (size_t i = 0; i < m_ownedDeclarators.size(); ++i) delete m_ownedDeclarators[i];
 }
@@ -2813,6 +2814,17 @@ void layoutVbtables(Symbol* cls, int sharedVb)
 
 } // namespace
 
+// a member of a union and everything in it share their bytes with the union's other members (IrInst::ownMember)
+void Sema::markInUnion(const Type* t, int depth)
+{
+    while (t && t->kind == Type::Array) t = t->inner;
+    if (!t || t->kind != Type::Class || !t->decl || t->decl->inUnion || depth > 64) return;
+    Symbol* cls = t->decl;
+    cls->inUnion = true;
+    for (size_t b = 0; b < cls->bases.size(); ++b) if (cls->bases[b].cls) markInUnion(cls->bases[b].cls->type, depth + 1);
+    for (size_t f = 0; f < cls->fields.size(); ++f) markInUnion(cls->fields[f]->type, depth + 1);
+}
+
 void Sema::layoutClass(Symbol* cls)
 {
     if (cls->layoutDone) return;
@@ -2824,6 +2836,8 @@ void Sema::layoutClass(Symbol* cls)
     // MSVC's empty bases: a base takes its size without the byte an empty class is given (nvSize), so an empty
     // base takes no space; a byte of padding separates a base that ends with a zero-sized subobject from a
     // following base that leads with one (E, E2 { int w; }: E at 0, E2 at 1, w at 4)
+    // an empty base at the end of the class is at the class's size, past its last byte (D8, E {}: E at 8, size 8), as
+    // cl 19.44 and 19.53 place it; cl 19.52 and cppparse up to 6.1.52 placed it one byte before (row G193)
     // MSVC places the bases with a vfptr at offset 0 first, in declaration order, then the others: the first of them
     // (the primary base) is at offset 0 and the class shares its vptr (NP, PB { virtual }: PB at 0, NP after it)
     std::vector<size_t> baseOrder;
@@ -2924,6 +2938,7 @@ void Sema::layoutClass(Symbol* cls)
         while (elem && elem->kind == Type::Array) elem = elem->inner;
         if (elem && elem->kind == Type::Class && elem->decl && !elem->decl->layoutDone) layoutClass(elem->decl);
         if (elem && elem->kind == Type::Class && elem->decl) endsZero = elem->decl->endsWithZeroSized;   // a member of class type has its full size
+        if (cls->isUnion) markInUnion(elem, 0);
         int s = m_types.sizeOf(ft), a = m_types.alignOf(ft);
         if (ft->kind == Type::Reference) { s = 8; a = 8; }
         if (pack > 0 && a > pack) a = pack;
@@ -2968,6 +2983,8 @@ void Sema::layoutClass(Symbol* cls)
             int shift = cls->vbptrOffset + 8 - baseEnd;
             if (align > 1) shift = (shift + align - 1) / align * align;
             for (size_t f = 0; f < members.size(); ++f) members[f]->offset += shift;
+            // and with them the empty bases that end the non-virtual bases (VE : E, virtual V: vbptr at 0, E at 8)
+            for (size_t b = 0; b < cls->bases.size(); ++b) if (cls->bases[b].cls && !cls->bases[b].isVirtual && cls->bases[b].offset >= baseEnd) cls->bases[b].offset += shift;
             off += shift;
             if (align < pa) align = pa;
         }
@@ -3003,9 +3020,6 @@ void Sema::layoutClass(Symbol* cls)
     }
     cls->leadsWithZeroSized = leadsZero;
     cls->endsWithZeroSized = endsZero;
-    // an empty base left at the very end of the class sits on its last byte (D8, E {}: E at 7, size 8)
-    for (size_t b = 0; b < cls->bases.size(); ++b)
-        if (cls->bases[b].cls && !cls->bases[b].isVirtual && cls->bases[b].cls->nvSize == 0 && cls->bases[b].offset >= cls->size) cls->bases[b].offset = cls->size - 1;
     // the members of anonymous unions and structs, now that the unnamed members holding them are placed
     for (size_t i = 0; i < cls->members->order.size(); ++i) {
         Symbol* m = cls->members->order[i];

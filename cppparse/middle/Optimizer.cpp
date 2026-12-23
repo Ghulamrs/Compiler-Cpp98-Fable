@@ -116,7 +116,7 @@ long foldInt(const std::string& sub, long x, long y, bool& ok)
     if (sub == "mul") return x * y;
     // unsigned operations see the 32-bit pattern of the constants (wider constants are sign-extended)
     const unsigned long ux = static_cast<unsigned long>(x), uy = static_cast<unsigned long>(y);
-    if (sub == "sdiv" || sub == "srem") { if (y == 0) { ok = false; return 0; } return sub == "sdiv" ? x / y : x % y; }
+    if (sub == "sdiv" || sub == "srem") { if (y == 0 || (y == -1 && x < -2147483647)) { ok = false; return 0; } return sub == "sdiv" ? x / y : x % y; }
     if (sub == "udiv" || sub == "urem") { if (y == 0 || x < 0 || y < 0) { ok = false; return 0; } return static_cast<long>(sub == "udiv" ? ux / uy : ux % uy); }
     if (sub == "shl") return (y >= 0 && y < 32) ? static_cast<long>(ux << y) : 0;
     if (sub == "ashr") return (y >= 0 && y < 32) ? (x >> y) : 0;
@@ -428,7 +428,10 @@ int Optimizer::constantFold(IrFunction& f)
                 }
             } else if (in.op == IrInst::Un && in.args.size() == 1 && in.args[0].isConst()) {
                 IrInst n; n.dst = in.dst; n.line = in.line; n.scope = in.scope; n.type = in.type;
-                if (in.sub == "neg" && in.args[0].kind == IrOperand::Imm) { n.op = IrInst::Const; n.args.push_back(IrOperand::imm(-in.args[0].ival, in.type)); }
+                if (in.sub == "neg" && in.args[0].kind == IrOperand::Imm) {
+                    if (in.args[0].ival == -2147483647L - 1 && isWideInt(in.type)) continue;   // 2147483648 is no immediate (row G310)
+                    n.op = IrInst::Const; n.args.push_back(IrOperand::imm(static_cast<long>(0UL - static_cast<unsigned long>(in.args[0].ival)), in.type));
+                }
                 else if (in.sub == "fneg" && in.args[0].kind == IrOperand::FImm) { n.op = IrInst::FConst; n.args.push_back(IrOperand::fimm(-in.args[0].fval, in.type)); }
                 else if (in.sub == "not" && in.args[0].kind == IrOperand::Imm) { n.op = IrInst::Const; n.args.push_back(IrOperand::imm(~in.args[0].ival, in.type)); }
                 else continue;
@@ -476,6 +479,29 @@ int Optimizer::constantFold(IrFunction& f)
     return changes;
 }
 
+namespace {
+
+// true when a register holds a value of the two types alike, so that one read through an address can stand for the
+// other: both floating or neither, the same size, and below four bytes (kept extended to 32 bits) the same extension
+bool sameRepresentation(const Type* a, const Type* b)
+{
+    if (a == b) return true;
+    if (!a || !b || a->isFloating() != b->isFloating()) return false;
+    const int n = a->builtinSize();
+    if (n == 0 || n != b->builtinSize()) return false;
+    return n >= 4 || (a->isUnsigned || a->kind == Type::Bool) == (b->isUnsigned || b->kind == Type::Bool);
+}
+
+// true when a value of type a at offset x and one of type b at offset y share no byte (the members of an anonymous
+// struct in a union, a cl extension, overlap the union's others at other offsets)
+bool disjoint(long x, const Type* a, long y, const Type* b)
+{
+    const int n = a ? a->builtinSize() : 0, m = b ? b->builtinSize() : 0;
+    return n > 0 && m > 0 && (x + n <= y || y + m <= x);
+}
+
+} // namespace
+
 int Optimizer::copyPropagation(IrFunction& f)
 {
     int changes = 0;
@@ -492,7 +518,9 @@ int Optimizer::copyPropagation(IrFunction& f)
                 ++changes;
             }
         }
-    // store-to-load forwarding and redundant loads within a block
+    // store-to-load forwarding and redundant loads within a block. A value held in a temporary with several definitions
+    // (a phi's, after fromSsa) is not given on: a use of the load's result may stand behind the next definition, as in
+    // the copies that end a loop's block.
     for (size_t b = 0; b < f.blocks.size(); ++b) {
         std::map<int, IrOperand> known;   // local -> operand holding its current value (temp or constant)
         std::vector<IrInst>& insts = f.blocks[b].insts;
@@ -502,7 +530,7 @@ int Optimizer::copyPropagation(IrFunction& f)
             if (in.op == IrInst::StoreLocal && in.args.size() == 2 && in.args[0].kind == IrOperand::Local) {
                 int local = in.args[0].id;
                 if (f.locals[static_cast<size_t>(local)].addressTaken) { known.erase(local); continue; }
-                if (in.args[1].kind == IrOperand::Temp || in.args[1].isConst()) known[local] = in.args[1]; else known.erase(local);
+                if ((in.args[1].kind == IrOperand::Temp && defCount[in.args[1].id] == 1) || in.args[1].isConst()) known[local] = in.args[1]; else known.erase(local);
                 continue;
             }
             if (in.op == IrInst::LoadLocal && in.args.size() == 1 && in.args[0].kind == IrOperand::Local) {
@@ -532,16 +560,17 @@ int Optimizer::copyPropagation(IrFunction& f)
         }
     }
     // memory store-to-load forwarding within a block: "storemem A, v" then "loadmem A" with the
-    // same address temporary. Another store invalidates everything unless both addresses are
-    // fields at different offsets of the same base; calls invalidate everything.
+    // same address temporary. Another store invalidates everything unless both addresses are fields of the same
+    // base that share no byte; calls invalidate everything.
     std::map<int, Def> defs;
     collectDefs(f, defs);
     for (size_t b = 0; b < f.blocks.size(); ++b) {
         std::map<int, IrOperand> mem;   // address temp -> value
+        std::map<int, const Type*> memType;   // address temp -> the type it was stored or loaded with
         std::vector<IrInst>& insts = f.blocks[b].insts;
         for (size_t i = 0; i < insts.size(); ++i) {
             IrInst& in = insts[i];
-            if (in.op == IrInst::StoreMem && in.args.size() == 2 && in.args[0].kind == IrOperand::Temp) {
+            if (in.op == IrInst::StoreMem && in.args.size() == 2 && in.args[0].kind == IrOperand::Temp) {   // of a volatile object too: it changes memory
                 int addr = in.args[0].id;
                 std::map<int, Def>::iterator da = defs.find(addr);
                 const IrInst* ad = da == defs.end() ? 0 : &f.blocks[static_cast<size_t>(da->second.block)].insts[static_cast<size_t>(da->second.index)];
@@ -552,16 +581,22 @@ int Optimizer::copyPropagation(IrFunction& f)
                         std::map<int, Def>::iterator db = defs.find(m->first);
                         const IrInst* bd = db == defs.end() ? 0 : &f.blocks[static_cast<size_t>(db->second.block)].insts[static_cast<size_t>(db->second.index)];
                         if (ad && bd && ad->op == IrInst::AddrField && bd->op == IrInst::AddrField && ad->args.size() == 1 && bd->args.size() == 1 &&
-                            ad->args[0].kind == IrOperand::Temp && bd->args[0].kind == IrOperand::Temp && ad->args[0].id == bd->args[0].id && ad->extra != bd->extra)
+                            ad->args[0].kind == IrOperand::Temp && bd->args[0].kind == IrOperand::Temp && ad->args[0].id == bd->args[0].id && disjoint(ad->extra, in.type, bd->extra, memType[m->first]))
                             keep = true;
                     }
                     if (keep) ++m; else mem.erase(m++);
                 }
-                if (in.args[1].kind == IrOperand::Temp || in.args[1].isConst()) mem[addr] = in.args[1]; else mem.erase(addr);
+                if (!in.isVolatile && ((in.args[1].kind == IrOperand::Temp && defCount[in.args[1].id] == 1) || in.args[1].isConst())) { mem[addr] = in.args[1]; memType[addr] = in.type; } else mem.erase(addr);
                 continue;
             }
+            if (in.op == IrInst::StoreMem) { mem.clear(); continue; }   // to a constant address: it may be any object's
+            // a volatile object is read again and its value not given on; nor is what was read before it, which another
+            // thread may have changed before the volatile object (cl's /volatile:ms, its x64 default)
+            if (in.isVolatile && in.readsMemory()) mem.clear();
+            if (in.op == IrInst::LoadMem && in.isVolatile) continue;
             if (in.op == IrInst::LoadMem && in.args.size() == 1 && in.args[0].kind == IrOperand::Temp) {
                 std::map<int, IrOperand>::iterator m = mem.find(in.args[0].id);
+                if (m != mem.end() && !sameRepresentation(memType[in.args[0].id], in.type)) { mem.erase(m); m = mem.end(); }
                 if (m != mem.end()) {
                     const Type* t = in.type;
                     if (m->second.kind == IrOperand::Temp) {
@@ -574,10 +609,13 @@ int Optimizer::copyPropagation(IrFunction& f)
                         in.args[0].type = t;
                     }
                     ++changes;
-                } else if (in.dst >= 0) mem[in.args[0].id] = IrOperand::temp(in.dst, in.type);
+                } else if (in.dst >= 0) { mem[in.args[0].id] = IrOperand::temp(in.dst, in.type); memType[in.args[0].id] = in.type; }
                 continue;
             }
-            if (in.op == IrInst::Call || in.op == IrInst::VCall || in.op == IrInst::Intrinsic || in.op == IrInst::CatchParam || in.op == IrInst::StoreGlobal) mem.clear();
+            // a local whose address is taken, written by name: an address may be its
+            if (in.op == IrInst::StoreLocal && !in.args.empty() && in.args[0].kind == IrOperand::Local && f.locals[static_cast<size_t>(in.args[0].id)].addressTaken) mem.clear();
+            if (in.op == IrInst::Call || in.op == IrInst::VCall || in.op == IrInst::Intrinsic || in.op == IrInst::CatchParam ||
+                in.op == IrInst::CatchEnd || in.op == IrInst::StoreGlobal) mem.clear();   // a handler's end destroys the exception object
         }
     }
     for (size_t b = 0; b < f.blocks.size(); ++b) {
@@ -657,7 +695,7 @@ int Optimizer::deadCode(IrFunction& f)
             std::vector<IrInst> kept;
             for (size_t i = 0; i < f.blocks[b].insts.size(); ++i) {
                 const IrInst& in = f.blocks[b].insts[i];
-                bool dead = in.dst >= 0 && uses[in.dst] == 0 && (in.pure() || in.readsMemory());
+                bool dead = in.dst >= 0 && uses[in.dst] == 0 && (in.pure() || (in.readsMemory() && !in.isVolatile));
                 if (in.op == IrInst::Nop) dead = true;
                 if (dead) ++removed; else kept.push_back(in);
             }
@@ -990,30 +1028,41 @@ namespace {
 
 bool isFloatingType(const Type* t) { return t && (t->kind == Type::Float || t->kind == Type::Double); }
 
-// an address that is valid for the whole function: a field (of a field ...) of *this, of an object a reference
-// parameter refers to, or of a local object. A load from it may be done early without risk of a fault.
-bool dereferenceable(const IrFunction& f, const IrOperand& o, const std::map<int, IrInst>& defs, int depth)
+// an address whose 'from' to 'to' bytes are valid at the end of block 'at': of a field (of a field ...) of *this, of an
+// object a reference parameter refers to, or of a local object. A load from it may be done there without risk of a fault,
+// if the loop around it reads it or not. What lies outside the object the type names is not (a cast to a derived class).
+bool dereferenceable(const IrFunction& f, const IrOperand& o, const std::map<int, IrInst>& defs, const std::vector<int>& idom, int at, long from, long to, int depth)
 {
     if (o.kind != IrOperand::Temp || depth > 8) return false;
     std::map<int, IrInst>::const_iterator d = defs.find(o.id);
     if (d == defs.end()) return false;
     const IrInst& in = d->second;
-    if (in.op == IrInst::AddrField || in.op == IrInst::Copy) return !in.args.empty() && dereferenceable(f, in.args[0], defs, depth + 1);
-    if (in.op == IrInst::AddrLocal) return true;
+    if (in.op == IrInst::AddrField || in.op == IrInst::Copy) {
+        const long by = in.op == IrInst::AddrField ? in.extra : 0;
+        return !in.args.empty() && dereferenceable(f, in.args[0], defs, idom, at, from + by, to + by, depth + 1);
+    }
+    if (in.op == IrInst::AddrLocal) return !in.args.empty() && from + in.extra >= 0 && to + in.extra <= f.locals[static_cast<size_t>(in.args[0].id)].size;
     if (in.op == IrInst::LoadLocal && !in.args.empty() && in.args[0].kind == IrOperand::Local) {
         const int id = in.args[0].id;
         const IrLocal& l = f.locals[static_cast<size_t>(id)];
-        if (l.isParam) return l.isThis || l.nonNull || (l.type && l.type->kind == Type::Reference);
-        // a local assigned exactly once, from such an address (an inlined call's copy of 'this' or of a reference)
+        if (l.isParam) return (l.isThis || l.nonNull || (l.type && l.type->kind == Type::Reference)) && from >= 0 && to <= l.pointee;
+        // a local assigned exactly once, from such an address (an inlined call's copy of 'this' or of a reference), and on
+        // every way to the block: "if (c) p = &x;" gives it no value on the other (row G301), nor does a try block whose
+        // first call throws before it, though the block that enters it dominates the handler
         if (l.addressTaken) return false;
         const IrOperand* value = 0;
-        int stores = 0;
+        int stores = 0, where = -1;
         for (size_t b = 0; b < f.blocks.size(); ++b)
             for (size_t i = 0; i < f.blocks[b].insts.size(); ++i) {
                 const IrInst& s = f.blocks[b].insts[i];
-                if (s.op == IrInst::StoreLocal && s.args.size() == 2 && s.args[0].kind == IrOperand::Local && s.args[0].id == id) { ++stores; value = &s.args[1]; }
+                if (s.op == IrInst::StoreLocal && s.args.size() == 2 && s.args[0].kind == IrOperand::Local && s.args[0].id == id) { ++stores; value = &s.args[1]; where = static_cast<int>(b); }
             }
-        return stores == 1 && dereferenceable(f, *value, defs, depth + 1);
+        if (stores != 1 || !Optimizer::dominates(idom, where, at)) return false;
+        if (where != at) {
+            const std::vector<IrInst>& insts = f.blocks[static_cast<size_t>(where)].insts;
+            for (size_t i = 0; i < insts.size(); ++i) if (insts[i].op == IrInst::TryBegin) return false;
+        }
+        return dereferenceable(f, *value, defs, idom, at, from, to, depth + 1);
     }
     return false;
 }
@@ -1023,9 +1072,15 @@ bool dereferenceable(const IrFunction& f, const IrOperand& o, const std::map<int
 int Optimizer::licm(IrFunction& f)
 {
     int changes = 0;
+    // -O3 takes C++'s type rule (3.10/15) at its word: a store of a float or double does not change an int or pointer member
+    // (narrowed to where no union and no cast in the function says otherwise: IrInst::ownMember, IrFunction::punsFloat).
+    // -O2 goes by the bytes, as cl does, and such a store may be to any object (rows G302 and G313)
+    const bool typeRule = m_level >= 3;
     f.computeCfg();
     std::vector<LoopInfo> loops;
     naturalLoops(f, loops);
+    std::vector<int> idom;   // hoisting moves instructions, not blocks: it stays right
+    dominators(f, idom);
     // every temp's defining instruction (temps are assigned once before SSA), for the dereferenceability test;
     // copies, since hoisting moves instructions between blocks
     std::map<int, IrInst> defs;
@@ -1043,18 +1098,22 @@ int Optimizer::licm(IrFunction& f)
         std::set<int> loopTemps;
         std::set<int> modifiedLocals;
         bool hasCall = false;
-        bool onlyFloatStores = true;   // every store in the loop writes a double / float (C++ aliasing: no int or pointer)
+        bool onlyFloatStores = true;   // every store to memory in the loop, if there is one, writes a double / float
+        bool floatStores = false;
+        bool volatileReads = false;    // another thread's writes may be waited for: what is read behind such a read is read after it
         for (size_t k = 0; k < loop.blocks.size(); ++k) {
             const IrBlock& blk = f.blocks[static_cast<size_t>(loop.blocks[k])];
             for (size_t i = 0; i < blk.insts.size(); ++i) {
                 const IrInst& in = blk.insts[i];
                 if (in.dst >= 0) loopTemps.insert(in.dst);
+                if (in.isVolatile && in.readsMemory()) volatileReads = true;
                 if ((in.op == IrInst::StoreLocal || in.op == IrInst::AddrLocal) && !in.args.empty() && in.args[0].kind == IrOperand::Local) modifiedLocals.insert(in.args[0].id);
                 if (in.op == IrInst::Call || in.op == IrInst::VCall || in.op == IrInst::Intrinsic || in.op == IrInst::Throw || in.op == IrInst::TryBegin ||
                     in.op == IrInst::TryEnd || in.op == IrInst::CatchParam || in.op == IrInst::CatchEnd) hasCall = true;
-                if ((in.op == IrInst::StoreMem || in.op == IrInst::StoreGlobal ||
-                     (in.op == IrInst::StoreLocal && !in.args.empty() && in.args[0].kind == IrOperand::Local && f.locals[static_cast<size_t>(in.args[0].id)].addressTaken)) &&
-                    !isFloatingType(in.type)) onlyFloatStores = false;
+                if (in.op == IrInst::StoreMem || in.op == IrInst::StoreGlobal ||
+                    (in.op == IrInst::StoreLocal && !in.args.empty() && in.args[0].kind == IrOperand::Local && f.locals[static_cast<size_t>(in.args[0].id)].addressTaken)) {
+                    if (isFloatingType(in.type)) floatStores = true; else onlyFloatStores = false;
+                }
             }
         }
         // preheader: the unique predecessor of the header outside the loop
@@ -1074,13 +1133,15 @@ int Optimizer::licm(IrFunction& f)
                 for (size_t i = 0; i < blk.insts.size(); ++i) {
                     IrInst& in = blk.insts[i];
                     // never a phi: its value depends on the edge it is entered by, even when every argument is a constant
-                    bool candidate = in.pure() && in.dst >= 0 && in.op != IrInst::Copy && in.op != IrInst::Phi;
+                    // nor what can fault: the loop may never run, or test the divisor first
+                    bool candidate = in.pure() && !in.mayTrap() && in.dst >= 0 && in.op != IrInst::Copy && in.op != IrInst::Phi;
                     if (in.op == IrInst::LoadLocal && !in.args.empty() && in.args[0].kind == IrOperand::Local && !modifiedLocals.count(in.args[0].id) &&
                         !f.locals[static_cast<size_t>(in.args[0].id)].addressTaken && !hasCall) candidate = true;
-                    // an int or pointer field the loop cannot change (no call, only floating-point stores) at an
-                    // address that cannot fault: b.cols(), the data pointer of a vector member
-                    if (in.op == IrInst::LoadMem && in.dst >= 0 && !hasCall && onlyFloatStores && in.type && !isFloatingType(in.type) &&
-                        !in.args.empty() && dereferenceable(f, in.args[0], defs, 0)) candidate = true;
+                    // an int or pointer the loop cannot change (no call; no store, or at -O3 only of floats and doubles) at an
+                    // address that cannot fault: b.cols(), the data pointer of a vector member, the key of a search
+                    if (in.op == IrInst::LoadMem && !in.isVolatile && !volatileReads && (!floatStores || (typeRule && in.ownMember && !f.punsFloat)) && in.dst >= 0 && !hasCall && onlyFloatStores && in.type && !isFloatingType(in.type) &&
+                        !in.args.empty() &&
+                        dereferenceable(f, in.args[0], defs, idom, pre, 0, in.type->builtinSize() > 0 ? in.type->builtinSize() : 8, 0)) candidate = true;
                     if (!candidate) continue;
                     bool invariant = true;
                     for (size_t a = 0; a < in.args.size(); ++a)
@@ -1262,6 +1323,7 @@ int Optimizer::inlineCalls(IrFunction& f, int maxInsts, int maxInstsInLoop)
                     dst.insts.push_back(in);
                 }
             }
+            if (g.punsFloat) f.punsFloat = true;
             // jump into the clone; load the result in the continuation
             IrInst jmp; jmp.op = IrInst::Br; jmp.line = call.line; jmp.scope = call.scope; jmp.args.push_back(IrOperand::block(blockBase));
             f.blocks[b].insts.push_back(jmp);
@@ -1280,6 +1342,40 @@ int Optimizer::inlineCalls(IrFunction& f, int maxInsts, int maxInstsInLoop)
     return changes;
 }
 
+namespace {
+
+// a value computed in the blocks 'inside' is used in another block
+bool usedOutside(const IrFunction& f, const std::set<int>& inside)
+{
+    std::set<int> temps;
+    for (std::set<int>::const_iterator b = inside.begin(); b != inside.end(); ++b) {
+        const std::vector<IrInst>& insts = f.blocks[static_cast<size_t>(*b)].insts;
+        for (size_t i = 0; i < insts.size(); ++i) if (insts[i].dst >= 0) temps.insert(insts[i].dst);
+    }
+    for (size_t b = 0; b < f.blocks.size(); ++b) {
+        if (inside.count(static_cast<int>(b))) continue;
+        const std::vector<IrInst>& insts = f.blocks[b].insts;
+        for (size_t i = 0; i < insts.size(); ++i)
+            for (size_t a = 0; a < insts[i].args.size(); ++a)
+                if (insts[i].args[a].kind == IrOperand::Temp && temps.count(insts[i].args[a].id)) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// The loops unrolled, and no others: a counted loop whose rounds can be written out one after the other.
+//  1. The header ends in the condition "i <relation> constant" that goes on into the body when true, and does nothing
+//     else that lasts: it computes and reads, stores nothing and reads no volatile object (its last, false, evaluation
+//     is not written out).
+//  2. i is a local whose address is not taken, set to a constant just before the loop.
+//  3. One block jumps back to the header, without a condition, and the one assignment to i in the loop, i = i + step
+//     with a constant step above 0, stands in it: so i is stepped once in every round that comes back.
+//  4. No value computed in the loop is used behind it but through a local or memory.
+//  5. No call, intrinsic, try region or throw in it.
+//  6. The number of rounds is what the relation says without a wrap: an unsigned one only from a start and to a limit
+//     below 2^31, i != limit only when the steps meet the limit.
+// Leaving the loop from its body (break, return, goto) is all right: the copies leave it for the same block.
 int Optimizer::unrollLoops(IrFunction& f, int maxTrip, int maxBody)
 {
     int changes = 0;
@@ -1303,6 +1399,15 @@ int Optimizer::unrollLoops(IrFunction& f, int maxTrip, int maxBody)
         const IrInst* ld = 0;
         for (size_t i = 0; i < header.insts.size(); ++i) if (header.insts[i].dst == cmp->args[0].id) ld = &header.insts[i];
         if (!ld || ld->op != IrInst::LoadLocal) continue;
+        bool plainHeader = true;
+        for (size_t i = 0; i + 1 < header.insts.size() && plainHeader; ++i) {
+            const IrInst& in = header.insts[i];
+            if (in.op != IrInst::Nop && (in.isVolatile || (!in.pure() && !in.readsMemory()))) plainHeader = false;
+        }
+        int latches = 0;
+        for (size_t p = 0; p < header.preds.size(); ++p) if (inLoop.count(header.preds[p])) ++latches;
+        const IrBlock& latch = f.blocks[static_cast<size_t>(loop.latch)];
+        if (!plainHeader || latches != 1 || loop.latch == loop.header || latch.insts.empty() || latch.insts.back().op != IrInst::Br) continue;
         int ivar = ld->args[0].id;
         if (f.locals[static_cast<size_t>(ivar)].addressTaken) continue;
         long limit = cmp->args[1].ival;
@@ -1315,9 +1420,11 @@ int Optimizer::unrollLoops(IrFunction& f, int maxTrip, int maxBody)
             bodyInsts += static_cast<int>(blk.insts.size());
             for (size_t i = 0; i < blk.insts.size(); ++i) {
                 const IrInst& in = blk.insts[i];
-                if (in.op == IrInst::Call || in.op == IrInst::VCall || in.op == IrInst::Intrinsic || in.op == IrInst::TryBegin || in.op == IrInst::Throw) { stores = 99; break; }
+                if (in.op == IrInst::Call || in.op == IrInst::VCall || in.op == IrInst::Intrinsic || in.op == IrInst::TryBegin || in.op == IrInst::TryEnd ||
+                    in.op == IrInst::CatchParam || in.op == IrInst::CatchEnd || in.op == IrInst::Throw || in.op == IrInst::Phi) { stores = 99; break; }
                 if (in.op == IrInst::StoreLocal && in.args[0].id == ivar) {
                     ++stores;
+                    if (loop.blocks[k] != loop.latch) { stores = 99; break; }
                     if (in.args[1].kind != IrOperand::Temp) { stores = 99; break; }
                     const IrInst* add = 0;
                     for (size_t j = 0; j < blk.insts.size(); ++j) if (blk.insts[j].dst == in.args[1].id) add = &blk.insts[j];
@@ -1344,17 +1451,19 @@ int Optimizer::unrollLoops(IrFunction& f, int maxTrip, int maxBody)
         if (!haveStart) continue;
         if (f.blocks[static_cast<size_t>(pre)].insts.back().op != IrInst::Br) continue;
         // trip count
-        long trip = -1;
-        if (rel == "slt" || rel == "ult") trip = limit > start ? (limit - start + step - 1) / step : 0;
-        else if (rel == "sle" || rel == "ule") trip = limit >= start ? (limit - start) / step + 1 : 0;
-        else if (rel == "ne") { if ((limit - start) % step == 0 && limit >= start) trip = (limit - start) / step; }
+        if ((rel == "ult" || rel == "ule") && (start < 0 || limit < 0)) continue;
+        const int64 distance = static_cast<int64>(limit) - start;
+        int64 trip = -1;
+        if (rel == "slt" || rel == "ult") trip = distance > 0 ? (distance + step - 1) / step : 0;
+        else if (rel == "sle" || rel == "ule") trip = distance >= 0 ? distance / step + 1 : 0;
+        else if (rel == "ne") { if (distance >= 0 && distance % step == 0) trip = distance / step; }
         if (!trueIsBody) continue;   // "while (!(i < n))" shapes are not handled
-        if (trip < 0 || trip > maxTrip) continue;
+        if (trip < 0 || trip > maxTrip || usedOutside(f, inLoop)) continue;
 
         // emit trip copies of the loop blocks
         int prevExit = -1;   // block whose final br must be redirected to the next copy
         int firstCopyHeader = -1;
-        for (long c = 0; c < trip; ++c) {
+        for (int c = 0; c < static_cast<int>(trip); ++c) {
             int blockBase = static_cast<int>(f.blocks.size());
             std::map<int, int> blockMap;
             for (size_t k = 0; k < loop.blocks.size(); ++k) blockMap[loop.blocks[k]] = blockBase + static_cast<int>(k);
@@ -1371,7 +1480,7 @@ int Optimizer::unrollLoops(IrFunction& f, int maxTrip, int maxBody)
             f.nextTemp += maxTemp + 1;
             for (size_t k = 0; k < loop.blocks.size(); ++k) {
                 int src = loop.blocks[k];
-                int nb = f.newBlock("unroll " + intToString(static_cast<int>(c + 1)) + "/" + intToString(static_cast<int>(trip)) + " " + f.blocks[static_cast<size_t>(src)].label);
+                int nb = f.newBlock("unroll " + intToString(c + 1) + "/" + intToString(static_cast<int>(trip)) + " " + f.blocks[static_cast<size_t>(src)].label);
                 IrBlock copy = f.blocks[static_cast<size_t>(src)];
                 copy.id = nb; copy.succs.clear(); copy.preds.clear();
                 for (size_t i = 0; i < copy.insts.size(); ++i) {
@@ -1384,7 +1493,7 @@ int Optimizer::unrollLoops(IrFunction& f, int maxTrip, int maxBody)
                     }
                 }
                 f.blocks[static_cast<size_t>(nb)] = copy;
-                f.blocks[static_cast<size_t>(nb)].label = "unroll " + intToString(static_cast<int>(c + 1)) + "/" + intToString(static_cast<int>(trip)) + " " + f.blocks[static_cast<size_t>(src)].label;
+                f.blocks[static_cast<size_t>(nb)].label = "unroll " + intToString(c + 1) + "/" + intToString(static_cast<int>(trip)) + " " + f.blocks[static_cast<size_t>(src)].label;
             }
             int copyHeader = blockMap[loop.header];
             // header copy: the condition is known true -> plain jump into the body

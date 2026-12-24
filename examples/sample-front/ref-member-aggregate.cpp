@@ -41,9 +41,8 @@ float scaled(int n, float f) { return n * f; }
 int make(int v) { std::printf("make%d ", v); return v; }
 T prvalue(int i) { return T(i); }
 
-// namespace scope: what is named by a constant is static data, as with cl, so an earlier initialiser sees it bound
-int early();
-int seen = early();
+// namespace scope (whether an initialiser earlier in the unit sees these bound is the implementation's, 3.6.2:
+// ref-member-static.cpp, row G273)
 int g = 1; const int cg = 4; int garr[3] = { 1, 2, 3 }; int* gptr = &g; T gt(1);
 Plain gPlain = { 2, g };
 Const gTemp = { 5 };
@@ -60,7 +59,6 @@ struct Statics { static Plain s; static Const t; };
 Plain Statics::s = { 8, garr[1] };
 Const Statics::t = { 2.75 };
 namespace { Plain unnamed = { 9, g }; }
-int early() { std::printf("early %d %d %d %d\n", &gPlain.r == &g, &gConst.i == &cg, &gNamed.t == &gt, gReadOnly.n); return 5; }
 
 void locals()
 {
@@ -124,7 +122,7 @@ int sum(const Nested& n) { return n.n + n.p.r + n.c.i + n.last; }
 int main()
 {
     std::setvbuf(stdout, 0, _IONBF, 0);
-    std::printf("\n%d %d %d %d %d %d %d | ", seen, gPlain.r, gTemp.i, gConst.i, gNested.p.r, gNested.c.i, gNested.last);
+    std::printf("\n%d %d %d %d %d %d | ", gPlain.r, gTemp.i, gConst.i, gNested.p.r, gNested.c.i, gNested.last);
     gPlain.r = 9; gList[1].r = 10; gShapes.array[2] = 11; *gShapes.pointer += 1;
     std::printf("%d %d %d %d %s %d %d %d %d %d | ", g, garr[0], garr[2], gShapes.fn(5), gShapes.text, gObj.t.id, gNamed.t.id, gList[2].r, gReadOnly.r, gPart.t.id + gField.i);
     std::printf("%d %d %d %d\n", Statics::s.r, Statics::t.i, unnamed.r, unnamed.n);

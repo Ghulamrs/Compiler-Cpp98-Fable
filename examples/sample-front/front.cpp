@@ -1101,7 +1101,7 @@ void show()
     { const L& r = L(21); std::printf("| bound "); } std::printf("| scope\n");
     { const L& r = mk(22); std::printf("| bound "); } std::printf("| scope\n");
     { int v = use(mk(23)) + use(L(24)); std::printf("| %d ", v); } std::printf("| scope\n");
-    { L a(25); const L& r = true ? L(26) : a; std::printf("| ?: %d ", r.v); } std::printf("| scope\n");
+    { L a(25); L b(26); const L& r = true ? b : a; std::printf("| ?: %d ", r.v); } std::printf("| scope\n");
 }
 }
 

@@ -21,6 +21,7 @@ struct ParallelJob {
 int  hardwareThreads();                                       // logical processors (at least 1)
 void runParallel(ParallelJob& job, size_t count, int threads); // threads <= 1 runs sequentially
 long millisecondsNow();                                       // clock for timing
+double millisecondsPrecise();                                 // the C library's clock, which steps by 1 ms where the one above steps by 16: --times
 
 // a simple mutual exclusion lock for the few shared structures (type interning, instantiation queue)
 class Mutex {

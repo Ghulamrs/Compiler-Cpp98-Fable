@@ -73,11 +73,11 @@ if ($null -eq $reference) { Write-Host "no reference output"; exit 1 }
 $lines = ($reference -split "`r?`n").Count
 foreach ($k in $results.Keys) {
     if ($k -eq "cl-cpp") { continue }
-    if ($results[$k] -eq $reference) { Write-Host ("{0,-14} identical ({1} lines)" -f $k, $lines) }
+    if ($results[$k] -ceq $reference) { Write-Host ("{0,-14} identical ({1} lines)" -f $k, $lines) }
     else {
         $failed++
         Write-Host ("{0,-14} DIFFERS" -f $k)
-        Compare-Object ($reference -split "`r?`n") ($results[$k] -split "`r?`n") | Format-Table -AutoSize | Out-String | Write-Host
+        Compare-Object -CaseSensitive ($reference -split "`r?`n") ($results[$k] -split "`r?`n") | Format-Table -AutoSize | Out-String | Write-Host
     }
 }
 

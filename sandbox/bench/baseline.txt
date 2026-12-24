@@ -1,0 +1,35 @@
+# sandbox\bench\baseline.txt - the figures scripts\bench.ps1 compares a build with. Written by bench.ps1 -Write only:
+# a line is rewritten when its figure gained beyond the margin, or lost on the user's word (it then names the row).
+# kernel: r16, r64 = the kernel's time by cppparse -O2 over cl /O2's, the least of 16 and of 64 places; cl, own =
+# the two least times of the 64 in microseconds; sum = its checksum. bytes: the code bytes of a kernel object.
+# unit: q = the self-built compiler's time on bench\unit.i over the cl-built one's, and the two in seconds.
+# text: the .text bytes of the two compilers and their ratio. at: the release that wrote the line.
+machine Intel(R) Core(TM) i5-10400T CPU @ 2.00GHz
+cl 19.44.35230
+kernel int.sum_index r16 8.8050 r64 8.8192 cl 0.3037 own 2.6784 sum -2092931872 at 6.1.62
+kernel int.crc32 r16 1.5187 r64 1.5145 cl 8.3118 own 12.5884 sum -1013235718 at 6.1.62
+kernel int.divmod r16 9.1157 r64 9.0737 cl 4.0261 own 36.5317 sum 452228601 at 6.1.62
+kernel fp.horner r16 7.5870 r64 7.6116 cl 3.6054 own 27.4427 sum 84315 at 6.1.62
+kernel fp.matmul_ijk r16 2.1675 r64 2.1706 cl 75.4952 own 163.8664 sum 789 at 6.1.62
+kernel call.small_class r16 12.3753 r64 12.4015 cl 1.1508 own 14.2716 sum 132712512 at 6.1.62
+kernel call.fib r16 1.5768 r64 1.5825 cl 11.6156 own 18.3819 sum 2584 at 6.1.62
+kernel struct.copy16 r16 6.8008 r64 6.8754 cl 0.2520 own 1.7326 sum 1484 at 6.1.62
+kernel br.switch_dense r16 0.6772 r64 0.6731 cl 36.4345 own 24.5258 sum -1881519442 at 6.1.62
+kernel virt.mixed r16 1.0134 r64 1.0005 cl 4.2742 own 4.2765 sum 172837 at 6.1.62
+kernel str.copy_buf r16 26.8453 r64 27.0959 cl 2.0605 own 55.8312 sum 100 at 6.1.62
+kernel str.sort r16 1.9142 r64 1.9160 cl 263.1831 own 504.2641 sum 232 at 6.1.62
+kernel cont.map_insert r16 2.8576 r64 2.8605 cl 543.5824 own 1554.9091 sum 5001 at 6.1.62
+kernel eh.dtor_in_loop r16 1.9359 r64 1.9224 cl 6.8736 own 13.2137 sum 134516288 at 6.1.62
+kernel mix.dm_mul r16 1.7128 r64 1.7075 cl 1845.8333 own 3151.6800 sum 481 at 6.1.62
+bytes k_int code 5779 at 6.1.62
+bytes k_fp code 7107 at 6.1.62
+bytes k_call code 8088 at 6.1.62
+bytes k_struct code 6412 at 6.1.62
+bytes k_branch code 5395 at 6.1.62
+bytes k_virt code 6727 at 6.1.62
+bytes k_str code 20735 at 6.1.62
+bytes k_cont code 35659 at 6.1.62
+bytes k_eh code 5911 at 6.1.62
+bytes k_mix code 18145 at 6.1.62
+unit q 1.4419 ref 6.372 self 9.188 at 6.1.62
+text ratio 2.7594 ref 3414720 self 9422416 at 6.1.62

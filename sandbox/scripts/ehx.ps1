@@ -99,7 +99,7 @@ foreach ($tables in "FH4", "FH3") {
             $msg = Link-Program (@("$out\main.obj", "$dir\cross-A.obj", "$dir\${name}6.obj") + $rest + @("$out\cppparse_rt.obj")) $prog | Out-String
             if ($LASTEXITCODE -ne 0) { Report "$model -O$lvl link" $false $msg; continue }
             $r = RunProgram $prog "cross 0"
-            Report "cl ($tables) + cppparse --eh=$model -O${lvl}: path 0 as the all-cl build" ($r[0] -eq 0 -and $r[1] -eq $ref0[1]) "       got '$($r[1])' exit $($r[0])"
+            Report "cl ($tables) + cppparse --eh=$model -O${lvl}: path 0 as the all-cl build" ($r[0] -eq 0 -and $r[1] -ceq $ref0[1]) "       got '$($r[1])' exit $($r[0])"
             $paths = if ($model -eq "table") { 1..6 } else { 2, 4, 6 }
             $bad = @()
             foreach ($path in $paths) {
@@ -178,12 +178,12 @@ function ClModel([string]$flavour, [int[]]$levels) {
             if ($LASTEXITCODE -ne 0) { Report "--eh=cl A+B = $combo -O$lvl link (cl $flavour)" $false $msg; continue }
             $run = RunProgram $prog ($Groups -join " ")
             $detail = ""
-            if ($run[0] -ne 0 -or $run[1] -ne $reference[1]) {
+            if ($run[0] -ne 0 -or $run[1] -cne $reference[1]) {
                 $x = $run[1] -split "`n"; $y = $reference[1] -split "`n"
                 $detail = "       exit $($run[0]) $($run[2])"
-                for ($i = 0; $i -lt [Math]::Max($x.Count, $y.Count); $i++) { if ($x[$i] -ne $y[$i]) { $detail += "`n       line $($i + 1): got '$($x[$i])'`n               cl  '$($y[$i])'"; break } }
+                for ($i = 0; $i -lt [Math]::Max($x.Count, $y.Count); $i++) { if ($x[$i] -cne $y[$i]) { $detail += "`n       line $($i + 1): got '$($x[$i])'`n               cl  '$($y[$i])'"; break } }
             }
-            Report "--eh=cl A+B = $combo -O$lvl against cl ${flavour}: output equals the all-cl build's" ($run[0] -eq 0 -and $run[1] -eq $reference[1]) $detail
+            Report "--eh=cl A+B = $combo -O$lvl against cl ${flavour}: output equals the all-cl build's" ($run[0] -eq 0 -and $run[1] -ceq $reference[1]) $detail
             if ($Groups -contains "state") {
                 # a terminate handler of one side, reached from the other's throw that nothing catches
                 $bad = @()

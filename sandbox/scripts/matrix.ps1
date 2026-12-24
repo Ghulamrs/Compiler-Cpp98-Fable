@@ -36,7 +36,7 @@ function Report([string]$name, [bool]$ok, [string]$detail = "") {
 function FirstDifference([string]$a, [string]$b) {
     $la = $a.Split("`n"); $lb = $b.Split("`n")
     for ($i = 0; $i -lt [Math]::Max($la.Count, $lb.Count); $i++) {
-        if ($i -ge $la.Count -or $i -ge $lb.Count -or $la[$i] -ne $lb[$i]) { return "       line $($i + 1):`n         got:      $($la[$i])`n         expected: $($lb[$i])" }
+        if ($i -ge $la.Count -or $i -ge $lb.Count -or $la[$i] -cne $lb[$i]) { return "       line $($i + 1):`n         got:      $($la[$i])`n         expected: $($lb[$i])" }
     }
     return ""
 }

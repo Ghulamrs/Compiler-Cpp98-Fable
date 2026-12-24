@@ -58,20 +58,28 @@ function SameBytes([string]$a, [string]$b) {
     if (-not (Test-Path $a) -or -not (Test-Path $b)) { return $false }
     return [System.Linq.Enumerable]::SequenceEqual([byte[]][System.IO.File]::ReadAllBytes("$Sandbox\$a"), [byte[]][System.IO.File]::ReadAllBytes("$Sandbox\$b"))
 }
+# The own units, libcpp and the runtime are compiled with --listing=asm (release 6.1.61): the object and the MASM
+# listing, which CompareGenerations compares of every unit in every self-host as before. The other listings (the
+# IR's dumps, the VM64 lowering and its text, the symbols, the tree, the map, the optimiser's log, with -g the
+# CodeView description) nothing here reads, and making them took a fifth to a quarter of a compile. CheckSample's
+# unit keeps every listing: its five files are compared with the starting compiler's. So the self-built compiler
+# no longer makes those listings of its own sources at -O2 and -O3 (it makes them of the suite's programs, at every
+# level, in suite-self); and a -Compiler of before release 6.1.61 does not know the option
 function CompileOwn([string]$compiler, [string]$objDir, [string]$libDir) {
     $failed = 0
+    $listing = "--listing=asm"
     if (Test-Path "$objDir\selfhost-level.txt") { Remove-Item "$objDir\selfhost-level.txt" }
     foreach ($f in $units) {
         $n = $f.BaseName
         if (Test-Path "$objDir\${n}6.obj") { Remove-Item "$objDir\${n}6.obj" }
-        $out = & $compiler --compile6 "-O$Lvl" --obj --msvc-mangling -q @OwnIncludes -o $objDir -n $n $f.FullName 2>&1 | Out-String
+        $out = & $compiler --compile6 "-O$Lvl" --obj --msvc-mangling -q $listing @OwnIncludes -o $objDir -n $n $f.FullName 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$objDir\${n}6.obj")) { $failed++; Write-Host "FAIL $n"; Write-Host (($out.Split("`n") | Select-String -Pattern "error|note|  line" | Select-Object -First 4 | ForEach-Object { $_.Line }) -join "`n") }
     }
     Write-Host "own sources compiled: $($units.Count - $failed) of $($units.Count)"
-    & $compiler --compile6 "-O$Lvl" --obj --msvc-mangling -q -I ..\include -o $libDir -n iostream "..\libcpp\iostream.cpp" | Out-Null
+    & $compiler --compile6 "-O$Lvl" --obj --msvc-mangling -q $listing -I ..\include -o $libDir -n iostream "..\libcpp\iostream.cpp" | Out-Null
     # the runtime, by the same compiler: --eh=table whatever CPPPARSE_EH says (it has no construct of a model)
     if (Test-Path "$libDir\cppparse_rt6.obj") { Remove-Item "$libDir\cppparse_rt6.obj" }
-    $rtOut = & $compiler --compile6 "-O$Lvl" --eh=table --obj --msvc-mangling -q -I ..\include -I ..\platform -o $libDir -n cppparse_rt "..\runtime\cppparse_rt.cpp" 2>&1 | Out-String
+    $rtOut = & $compiler --compile6 "-O$Lvl" --eh=table --obj --msvc-mangling -q $listing -I ..\include -I ..\platform -o $libDir -n cppparse_rt "..\runtime\cppparse_rt.cpp" 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$libDir\cppparse_rt6.obj") -or $rtOut.Trim() -ne "") { $failed++; Write-Host "FAIL runtime\cppparse_rt.cpp"; Write-Host $rtOut }
     else { Write-Host "runtime\cppparse_rt.cpp compiled by the same compiler" }
     if ($failed -eq 0) { Set-Content -Encoding ascii "$objDir\selfhost-level.txt" $stamp }

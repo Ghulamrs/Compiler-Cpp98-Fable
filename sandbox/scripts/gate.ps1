@@ -1,9 +1,11 @@
 # gate.ps1 - the release gate: the worktree must be clean (git status --porcelain prints nothing: no change, no
 # untracked file that is not ignored) before and after harness.ps1, and every check of harness.ps1 must pass.
 # Exit code 0 only then. -Quick is passed on to harness.ps1 (the suite and selfhost -Lvl 0), -RequireGride as well
-# (a check skipped because GRIDE is not found then fails the gate; the gate of a machine that has GRIDE).
-# Usage: powershell -ExecutionPolicy Bypass -File cpp\sandbox\scripts\gate.ps1 [-Quick] [-RequireGride]
-param([switch]$Quick, [switch]$RequireGride)
+# (a check skipped because GRIDE is not found then fails the gate; the gate of a machine that has GRIDE), and
+# -SelfhostO3 (the self-host at -O3 as a last check; the gate of a release that gets both runs), and -RequireBench
+# (the check bench then fails where it would be skipped; the gate of the machine its baseline was written on).
+# Usage: powershell -ExecutionPolicy Bypass -File cpp\sandbox\scripts\gate.ps1 [-Quick] [-RequireGride] [-RequireBench] [-SelfhostO3]
+param([switch]$Quick, [switch]$RequireGride, [switch]$RequireBench, [switch]$SelfhostO3)
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 
@@ -24,7 +26,7 @@ if ($dirty.Count -ne 0) {
 }
 Write-Host "PASS    clean worktree"
 
-$harnessArgs = @(); if ($Quick) { $harnessArgs += "-Quick" }; if ($RequireGride) { $harnessArgs += "-RequireGride" }
+$harnessArgs = @(); if ($Quick) { $harnessArgs += "-Quick" }; if ($RequireGride) { $harnessArgs += "-RequireGride" }; if ($SelfhostO3) { $harnessArgs += "-SelfhostO3" }; if ($RequireBench) { $harnessArgs += "-RequireBench" }
 & powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\harness.ps1" @harnessArgs
 $harnessCode = $LASTEXITCODE
 

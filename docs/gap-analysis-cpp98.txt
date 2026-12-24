@@ -53,8 +53,8 @@ WHAT IS LEFT
    as an array back-referenced by a later T* const one (row G78); cl keeps void (*)(int* const) and void (*)(int*)
    apart in typeid, handlers and explicit template arguments, cppparse takes one type as 8.3.5/3 says (row G77);
    the CodeView type of such a function pointer has no written cv (row G76). Found by the probes and review of row
-   G58: refused: a class operand converted by a conversion function in [], unary operators and
-   compound assignment (row G83).
+   G58: refused: a conditional expression used as an lvalue through a conversion function to a
+   reference (row G83).
    Found by the review of row G82: refused: a conversion function to a pointer to member written without a typedef
    (row G89). Found by the review of row G67: wrong code: a volatile object takes a
    conversion function that is not volatile (row G109, after row G42).
@@ -77,10 +77,9 @@ WHAT IS LEFT
    parameters named otherwise is another template (row G143, a link failure).
    Found by the review of row G83's reference part: refused: a conversion function called by its
    conversion-function-id (row G144), a direct-initialisation through two conversion functions (row G149).
-   Found by the review of row G145: wrong code: an operator's member candidates are taken before its non-member
-   ones are looked at (row G166), the built-in candidates do not compete with a user-declared operator (row G167),
-   an argument that is a cast to a class by value and is converted through its conversion function calls it on
-   another object (row G168), a volatile object's conversion function is chosen without its cv (row G169);
+   Found by the review of row G145: wrong code: an argument that is a cast to a class by value and is converted
+   through its conversion function calls it on another object (row G168), a volatile object's conversion function
+   is chosen without its cv (row G169);
    refused: a conversion function to a pointer to member written without a typedef (row G171).
    Found by the review of row G218: refused: a reference bound to a temporary of a qualification conversion is ranked
    as a conversion (S106, row G236), int* const& and int* const volatile& are one decorated name (an internal error,
@@ -90,7 +89,8 @@ WHAT IS LEFT
    Found by the tests and review of row G195: wrong code: a base mem-initialiser written as std::string("...") is
    ignored (row G245), by-value arguments already built are not destroyed when a later one throws (row G246),
    X x = X(5); calls X(...) beside X(const X&) (row G248); refused: a constructor template chosen inside sizeof is
-   instantiated (row G244), a constructor template does not deduce from a derived class (row G247); accepted: two
+   instantiated (row G244), a constructor template does not deduce from a derived class (row G247, wrong code since
+   the built-in operator candidates of row G83 when an operator template is not deduced); accepted: two
    equally good constructors, or a volatile operand, in the copy-initialisation from a derived class (row G243); as
    cl, not as 15.3/16: catch (B b) for a thrown D copies by B(const B&) (row G242).
    Found by the tests and review of row G194: wrong code: a conditional operator of an A and an X converts the X by
@@ -100,6 +100,31 @@ WHAT IS LEFT
    Found by the review of row G174: wrong code: a non-member operator& for an enumeration operand is not called
    (row G253); as C++98, not as cl: libcpp takes the address of its elements with a plain & and so calls an
    element's operator& where cl's library does not (row G252).
+   Found by the review of row G188: refused: list<int>::iterator == const_iterator (row G255), pair's > <= >= and
+   bitset's << and >> missing in libcpp (row G256), std::div_t and std::ldiv_t not in std (row G257), the
+   parameter names of a definition declared again after it (row G258); through libcpp, unlike cl:
+   s.insert(0, 2, 'c') on a string is ambiguous, its iterator being a pointer (row G254).
+   Found by the review of row G166: wrong code: a const object calls the non-const operator-> (row G260), a
+   copy-initialisation calls a converting constructor whose argument needs a conversion function (row G263);
+   refused: reverse_iterator's + and [] and the comparison of a const_reverse_iterator with a reverse_iterator
+   (row G261), vector's > and std::rel_ops missing in libcpp (row G262); as C++98, not as cl: a member operator
+   template ordered against a non-member one (row G259); refused, with the wrong message: a member found in
+   two base subobjects (row G264); accepted: a private using-declaration does not restrict access (row G265).
+   Found by the reviews of row G167: wrong code: an operator template is not called for a function's local
+   enumeration named as another function's (row G268); refused: after one conversion function, a const reference to a
+   pointer that needs a qualification conversion is not ordered after the pointer itself (row G269); accepted: a class with conversion
+   functions to int and bool as an arithmetic operand, which C++98 finds ambiguous (row G266), arithmetic on a
+   pointer to an incomplete class (row G267).
+   Found by the review of row G269: wrong code: a scalar member initialised by a mem-initialiser from a class object
+   does not call its conversion function (row G284), nor does a conditional with a class object and an arithmetic
+   operand (row G285), the first declared of two conversion functions is taken where the other is better (row G287);
+   refused: f(A*) beside f(const A*) for a pointer to a class derived from A (row G286).
+   Found by the probes of row G193: accepted: = {} for a class with a base, whose value is then left indeterminate
+   (row G277).
+   Found by the review of row G193: wrong code: a pointer of static storage initialised with the address of an object
+   of a derived class is not adjusted to the base (row G278), a base's mem-initialiser named by a template parameter
+   or a typedef is ignored (row G279), a dynamic_cast to a base held twice returns the first one (row G281); refused:
+   new A(...) in the body of class A (row G280), A::put(b); in a class template with a parameter A (row G282).
    Found by the review of row G116: wrong code: the stack is unwound before terminate is called for an exception in
    the copy of a handler's by-value variable, in the table and sjlj models (row G220).
    Found by the probes and review of row G219: wrong code: int* p = &arr[1]; and a plain reference at namespace scope
@@ -126,9 +151,8 @@ WHAT IS LEFT
    G147, G121 and G124 (shipped by lane wrong-code-8): wrong code: a namespace-scope reference bound behind a comma to a
    member of a class prvalue does not keep the temporary (row G192); refused: a pointer to member declarator whose
    class is a template-id, int (C<int>::*pm)() (row G190).
-   Found by the review of row G182: wrong code: the bool rule of 13.3.3.2/4 is not applied
-   to the conversion after a conversion function (row G200, which also refuses f(bool) beside f(const void*) for
-   such an operand), an operand that a conversion function converts is passed unconverted in a call through a
+   Found by the review of row G182: wrong code: an operand that a conversion function converts is passed
+   unconverted in a call through a
    pointer to function (row G201); refused: a conversion through a constructor E(...), a string literal for
    M(char*), a conditional of a class operand and a throw-expression (row G197).
    Found by the probes of row G134's review: refused: a class template with a member whose declared type is another
@@ -185,8 +209,7 @@ WHAT IS LEFT
      reference member left out, cv dropped (row G185, 8.5.3, 12.6.2; cl C2440, C2530, C2439), found by row G128's
      review.
    - an integer or another enumeration converted implicitly to an enumeration, E e = 2; (row G186, 7.2/9; cl
-     C2440), and a call ambiguous because each candidate is better in another argument (row G188, 13.3.3/2; cl
-     C2666), found by row G170's probes and review.
+     C2440), found by row G170's probes and review.
    - an ambiguous conversion through converting constructors, S(long) beside S(double) from an int: the first
      declared is taken (row G196, 13.3.3/2; cl C2440), found by row G182's review.
    - a const variable initialised through an object that does more than read used as a constant (row G98, 5.19; cl
@@ -221,9 +244,15 @@ WHAT IS LEFT
    copy-initialised through a conversion
    function template: cl deduces through the copy constructor's const S&, cppparse from the class as 14.8.2.3
    says (row G142); cl's own versions disagree on where a trailing empty base class lies (struct DE : D8, E {}: cl
-   19.52 on the object's last byte, which cppparse mirrors, cl 19.44 and the preview 19.53 at its size; row G193, a
-   decision for the user before any change; the scripts measure against Visual Studio's default toolset, the 19.52
-   line: cl 19.52.37029 since 2026-12-11, 19.52.36725 before; that cl and the preview read a handler's by-value
+   19.52 on the object's last byte, cl 19.44 and the preview 19.53 at its size, where cppparse puts it since release
+   6.1.53, the user's decision, so objects of 6.1.52 and before differ; row G193); the layout of classes with virtual
+   bases or __declspec(align) differs from cl's in the cases of rows G275 and G276; the scripts measure against cl
+   19.44.35230, toolset 14.44.35207, pinned since release 6.1.53, the user's choice; cl 19.52.37029 from 2026-12-11, 19.52.36725 before; where C++98 leaves
+   the choice to the implementation cl 19.44 copies the class rvalue a conditional chooses, which cppparse and cl
+   19.52 elide (row G272, sample-front/cond-elide.cpp against cppparse's own expected output), and initialises
+   aggregates with reference members dynamically, which cppparse and cl 19.52 initialise statically (row G273,
+   sample-front/ref-member-static.cpp likewise); cl 19.44 /O2 inlines a call the eh checks' unwind walk counts, so
+   their cl reference is built with /Ob0 (row G274); cl 19.52 and the preview read a handler's by-value
    parameter as 0 at /O2 in a handler that returns a class, cl's own defect: row G210, sample-ehx catches by
    reference there and sample-front/handler-result.cpp has the by-value forms against cl /Od); in
    the table and sjlj models a base caught by value from a derived thrown object is copied by V(const V&) where
@@ -508,6 +537,24 @@ FIXED SINCE THE PREVIOUS VERSION OF THIS FILE (2026-10-23)
   branch): at -O2 hx || hd after another logical operator gave 0, and a while loop whose continue is folded away
   read the new value of a variable for its old one. Every line is cl's (sample-front/logic-phi.cpp, test 17, in the
   three exception models, and the review's 25 programs at -O3 too).
+- G295 to G300, G307 (2026-12-21): seven faults of the optimiser from -O1, in every release from v6.0 to 6.1.55 (-O0 is right),
+  found by random programs against cl and a review: a phi behind a simplified one lost the value of an edge (a
+  variable without its value from before a loop, or a loop without end); the forwarding of memory within a block kept
+  a value read through a pointer or a reference after the variable was changed by its name, gave it to a read of
+  another type unconverted, took the members of an anonymous struct in a union for apart from the union's others,
+  gave on a phi's value past its next assignment, passed over a store to a constant address, and
+  passed over the end of a handler, where the exception object's destructor may write (G307). Every line is cl's
+  (sample-front/loop-phis.cpp and forwarded-reads.cpp, test 17, in the three exception models).
+- G301 to G305 (2026-12-21): five faults of the optimiser, in every release from v6.0 to 6.1.56 (-O0 is right), found by
+  the review of rows G295 to G300: from -O2 a division or remainder left a loop that tests its divisor or never runs,
+  and a member of a union was read before the loop that writes the union's float or double; volatile objects were read
+  once for many times; at -O3 loops were written out round by round that are no plain counted ones; a constant
+  INT_MIN / -1 ended the compiler. A load through a pointer not set on every way left its loop too, and a negated
+  constant -2147483648 of type long long was folded in 32 bits (G310). Every line is cl's (sample-front/loop-motion.cpp,
+  unrolled-loops.cpp, float-pun.cpp, float-shown.cpp and volatile-bits.cpp, test 17, in the three exception models; all
+  but float-pun.cpp at -O3 too from 6.1.58). The type rule of 3.10/15 for loops that store only floats and doubles is on
+  at -O3 only from 6.1.58 (G313, the user's decision; README): a program that writes an int member through a float
+  pointer whose cast the function does not show is cl's up to -O2 and can differ at -O3.
 - G82 (2026-12-01): a condition of if, while or for that declares a class variable converts it as if (x) does: a
   base's operator bool, the class's own beside an operator double declared first, a virtual one through a reference
   (it was the first scalar conversion function among the class's own members, or the constant 0); a class without
@@ -612,7 +659,8 @@ FIXED SINCE THE PREVIOUS VERSION OF THIS FILE (2026-10-23)
   were reference arguments, results, mem-initialisers and casts, and a const reference bound a copy of the result;
   a static_cast through a conversion function by value is refused as cl refuses it. Every line is cl's
   (sample-front/conv-ref.cpp, test 17, in the three exception models; convref-refused.cpp for cl's refusals). The
-  built-in operator part of row G83 is open; the rows its review found are under WHAT IS LEFT, 1 and 2.
+  built-in operator part of row G83 is fixed with stage 3 of rows G166 and G167 (below); the rows its review found
+  are under WHAT IS LEFT, 1 and 2.
 - G135, G150 to G152 (2026-12-05, stage 0 of row G32): the matcher of class template partial specialisations
   (14.5.4.1): a value parameter repeated in a pattern has one value (V<N, N> matched V<3, 4>), a name in a value
   position that is no parameter is a value (W<T, K> matched W<long, 3>), a primary only declared still has its
@@ -767,6 +815,31 @@ FIXED SINCE THE PREVIOUS VERSION OF THIS FILE (2026-10-23)
   &x (5.3.1/4, 13.3.1.2); with none viable, for &C::m and for a class not yet defined, the built-in &. Every line is
   cl's (sample-front/user-address-of.cpp, test 17, in the three exception models). The rows its review found are
   under WHAT IS LEFT, 1.
+- G188 (2026-12-18): a call whose candidates are each better in another argument, or of which none is better than
+  every other, is ambiguous (13.3.3/2): S106 as cl's C2666 and C2668, for calls, constructors and operators of
+  enumerations (sample-front/ambiguous-call-refused.cpp, test 17's rejected units); the calls that have a best
+  function call it as cl (sample-front/overload-best.cpp, in the three exception models). Stage 0 of the design of
+  rows G166 and G167. The rows its review found are under WHAT IS LEFT, 1.
+- G166 (2026-12-18): the member candidates of an operator, its non-member candidates of ordinary and
+  argument-dependent lookup are one set in one overload resolution, the left operand the members' implied object
+  argument (13.3.1.2/3, 13.3.1/4); an ambiguous operator is S106 as cl's C2593 and C2666, a private member chosen
+  S150 (sample-front/operator-ambiguous-refused.cpp, test 17's rejected units); every other line is cl's
+  (sample-front/operator-candidates.cpp, in the three exception models). Stage 1 of the design of rows G166 and
+  G167. The rows its review found are under WHAT IS LEFT, 1.
+- G167 (2026-12-18): the built-in candidates of 13.6 are in the same set (13.3.1.2/3), made from the types the
+  operands reach through their conversion functions; a user operator reached through worse conversions loses to
+  them, && and || chosen as built-in operators short-circuit, and the conversion of a class operand to long is gone:
+  the ambiguities it hid are S106 as cl's C2593 and C2666 (sample-front/builtin-ambiguous-refused.cpp, test 17's
+  rejected units); every other line is cl's (sample-front/builtin-candidates.cpp, in the three exception models).
+  Stage 2 of the design of rows G166 and G167. With it
+  row G200: 13.3.3.2/4 orders the conversions after a conversion function. The rows its reviews found are under
+  WHAT IS LEFT, 1.
+- G83, its built-in operator part (2026-12-18): the built-in candidates of 13.6 for unary + - ~ *, ++ and -- through
+  a conversion function to a reference, compound assignment to a non-class left operand, [] and ->* (13.6/3-13,
+  /18-22) join the same set, so a class operand converted by its conversion function takes part in them as cl's does
+  (sample-front/builtin-unary-compound.cpp, test 17, in the three exception models; builtin-operand-refused.cpp for
+  cl's refusals), and unary + takes a pointer (5.3.1/6). Stage 3 of the design of rows G166 and G167. An operator
+  template is not deduced from a derived class there (row G247, now wrong code).
 - G46 (2026-11-26): a covariant override whose result moves has a slot of its own beside the one with the return
   thunk; a class that overrides it again took the first slot only (B's own slot kept B::g: a call through B*
   reached it, and a pure virtual one left the class abstract, S151). It takes every slot that holds the function

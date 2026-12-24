@@ -1,7 +1,7 @@
 # guard.ps1 - dot-sourced: the memory and time guard of the scripts. A compiler fault once took 39 GB and brought the
 # machine down; since then no cppparse.exe and no compiled test program is started outside a guard. Two guards:
 #
-#   Invoke-Guarded <program> <arguments> [-MaxBytes 3GB] [-MaxSeconds 120] [-PollMs 250]
+#   Invoke-Guarded <program> <arguments> [-MaxBytes 3GB] [-MaxSeconds 120] [-PollMs 250] [-Affinity 0]
 #       runs one program and ends it when its private bytes pass -MaxBytes or after -MaxSeconds, looking every
 #       -PollMs milliseconds. It returns the program's output (stdout, then stderr; each alone in $script:guardOut
 #       and $script:guardErr) and sets $script:guardRc to the exit code ($GuardKilled, -998: ended by the guard,
@@ -9,6 +9,17 @@
 #       seen and $script:guardSeconds to the time it ran. When it ends a program it prints a line "RUNAWAY (<why>):
 #       killed <command line>" and adds it to out\runaway.log. It looks only every -PollMs, so a program can pass
 #       the limit by what it takes in that time; the job below cannot be passed.
+#       -Affinity <mask>, for a timing (bench.ps1): the program runs at high priority on the logical processors of
+#       the mask, set as soon as it has started ($script:guardPinned is false where the system refused that).
+#       $script:guardLife is the time from the program's start to its end as the system recorded them, in seconds
+#       (0 where it does not say), without what PowerShell needs to start it and to see its end.
+#
+#   a timing is alone (the bench check): bench.ps1 holds a mutex of the machine while it times, and harness.ps1
+#   and random.ps1 wait for it before each check, so that no check of another run starts beside a timing.
+#       Enter-BenchAlone [-Seconds 1800]  takes the mutex; false when another bench run still holds it after
+#                                      -Seconds. Leave-BenchAlone gives it back
+#       Wait-BenchAlone [-Seconds 3600]   waits while a bench run holds the mutex, and says so once; returns the
+#                                      seconds it waited (it goes on after -Seconds, whoever holds it)
 #
 #   a job: a Windows job object, a group of processes with limits that the system itself enforces. A process started
 #   by a process of the job is in the job, so a script that knows nothing of the guard is held with all it starts.
@@ -75,16 +86,17 @@ function Read-GuardText([string]$Path) {
         try { $r = New-Object IO.StreamReader($fs); return $r.ReadToEnd() } finally { $fs.Close() }
     } catch { return "" }
 }
-function Invoke-Guarded([string]$Program, [string[]]$Arguments = @(), [long]$MaxBytes = 3GB, [int]$MaxSeconds = 120, [int]$PollMs = 250) {
+function Invoke-Guarded([string]$Program, [string[]]$Arguments = @(), [long]$MaxBytes = 3GB, [int]$MaxSeconds = 120, [int]$PollMs = 250, [long]$Affinity = 0) {
     $so = [IO.Path]::GetTempFileName(); $se = [IO.Path]::GetTempFileName()
     $al = Format-GuardArgs $Arguments
     $sp = @{ FilePath = $Program; NoNewWindow = $true; PassThru = $true; RedirectStandardOutput = $so; RedirectStandardError = $se }
     if ($al -ne "") { $sp.ArgumentList = $al }
-    $script:guardRc = $GuardNotStarted; $script:guardPeak = 0; $script:guardSeconds = 0; $script:guardOut = ""; $script:guardErr = ""; $script:guardWhy = ""
+    $script:guardRc = $GuardNotStarted; $script:guardPeak = 0; $script:guardSeconds = 0; $script:guardOut = ""; $script:guardErr = ""; $script:guardWhy = ""; $script:guardLife = 0; $script:guardPinned = $true
     $p = $null
     try { $p = Start-Process @sp -ErrorAction Stop } catch { $script:guardErr = "Invoke-Guarded: could not start $Program ($_)" }
     if ($null -eq $p) { Remove-Item $so, $se -ErrorAction SilentlyContinue; return $script:guardErr }
     $null = $p.Handle
+    if ($Affinity -ne 0) { try { $p.PriorityClass = 'High'; $p.ProcessorAffinity = [IntPtr]$Affinity } catch { $script:guardPinned = $false } }
     $sw = [Diagnostics.Stopwatch]::StartNew(); $why = ""
     while (-not $p.WaitForExit($PollMs)) {
         $mem = 0
@@ -95,6 +107,7 @@ function Invoke-Guarded([string]$Program, [string[]]$Arguments = @(), [long]$Max
         if ($why -ne "") { try { $p.Kill() } catch {}; $null = $p.WaitForExit(30000); break }
     }
     $script:guardSeconds = $sw.Elapsed.TotalSeconds
+    try { $script:guardLife = ($p.ExitTime - $p.StartTime).TotalSeconds } catch { $script:guardLife = 0 }
     $script:guardOut = Read-GuardText $so; $script:guardErr = Read-GuardText $se
     Remove-Item $so, $se -ErrorAction SilentlyContinue
     $text = $script:guardOut + $script:guardErr
@@ -102,6 +115,47 @@ function Invoke-Guarded([string]$Program, [string[]]$Arguments = @(), [long]$Max
     if ($why -ne "") { $script:guardRc = $GuardKilled; return $text + "`n" + (Write-Runaway $why "$Program $al") }
     $script:guardRc = $p.ExitCode
     return $text
+}
+# the mutex of a timing: one for the machine, whoever runs the scripts (it is made so that every user's shell,
+# with or without an administrator's rights, may wait for it). A holder that ended without giving it back has left
+# it free (the system says "abandoned", which counts as taken here)
+$BenchAloneName = "Global\cppparse-bench"
+$script:benchAlone = $null
+function Open-BenchMutex {
+    $rule = New-Object Security.AccessControl.MutexAccessRule((New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::WorldSid, $null)), ([Security.AccessControl.MutexRights]"Synchronize, Modify"), ([Security.AccessControl.AccessControlType]::Allow))
+    $security = New-Object Security.AccessControl.MutexSecurity
+    $security.AddAccessRule($rule)
+    $made = $false
+    return New-Object Threading.Mutex($false, $BenchAloneName, [ref]$made, $security)
+}
+function Enter-BenchAlone([int]$Seconds = 1800) {
+    if ($null -ne $script:benchAlone) { return $true }
+    $m = $null
+    try { $m = Open-BenchMutex } catch { Write-Host "note: the mutex $BenchAloneName cannot be had ($_); the timing goes on without it"; return $true }
+    $got = $false
+    try { $got = $m.WaitOne([TimeSpan]::FromSeconds($Seconds)) } catch [Threading.AbandonedMutexException] { $got = $true }
+    if ($got) { $script:benchAlone = $m } else { $m.Close() }
+    return $got
+}
+function Leave-BenchAlone {
+    if ($null -eq $script:benchAlone) { return }
+    try { $script:benchAlone.ReleaseMutex() } catch {}
+    $script:benchAlone.Close(); $script:benchAlone = $null
+}
+function Wait-BenchAlone([int]$Seconds = 3600) {
+    $m = $null
+    try { $m = Open-BenchMutex } catch { Write-Host "note: the mutex $BenchAloneName cannot be had ($_); a bench run of another shell is not waited for"; return 0 }
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $got = $false
+    try {
+        $got = $m.WaitOne(0)
+        if (-not $got) {
+            Write-Host "a bench run is timing (bench.ps1 holds the mutex $BenchAloneName): waiting for it"
+            $got = $m.WaitOne([TimeSpan]::FromSeconds($Seconds))
+        }
+    } catch [Threading.AbandonedMutexException] { $got = $true }
+    if ($got) { try { $m.ReleaseMutex() } catch {} }
+    $m.Close()
+    return [int]$sw.Elapsed.TotalSeconds
 }
 
 function Use-GuardJob {

@@ -94,6 +94,12 @@ int main()
     expect("g_ne.w", g_ne.w, 9);
     EM em; em.w = 5;
     expect("emSum(&em)", emSum(&em), 6);
+    DE de; de.x = 2.5;
+    expect("deOfE(&de)", (long)(deOfE(&de) * 10), 25);
+    expect("deToE(&de)", deToE(&de) == static_cast<E*>(&de), 1);
+    DEd ded; ded.x = 1.5; ded.d = 0x12345678;
+    expect("deAssign(&ded)", deAssign(&ded), 0x12345678);
+    expect("ded.d", ded.d, 0x12345678);
     EVal v;
     expect("evalGet(v, 12)", evalGet(v, 12), 12);
     expect("v.v after evalGet", v.v, 12);

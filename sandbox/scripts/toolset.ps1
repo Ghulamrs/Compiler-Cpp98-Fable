@@ -54,6 +54,9 @@ $link = "$Msvc\bin\Hostx64\x64\link.exe"
 New-Item -ItemType Directory -Force "$Sandbox\out\tmp" | Out-Null
 $env:TMP  = "$Sandbox\out\tmp"
 $env:TEMP = "$Sandbox\out\tmp"
+# CPPPARSE_LIST (the listings a --compile6 writes, release 6.1.61) is not handed on from the caller's environment: the
+# scripts read the listings of their own compiles, and name the kinds themselves where they want fewer
+if ($env:CPPPARSE_LIST) { Write-Host "note: CPPPARSE_LIST=$($env:CPPPARSE_LIST) is set in the environment; the scripts' compiles write the listings they read, so the variable is not used here"; Remove-Item env:CPPPARSE_LIST }
 # The error mode of this PowerShell, which every program it starts inherits: "no fault dialog" is added
 # (SetErrorMode, SEM_NOGPFAULTERRORBOX). A test program that ends by abort() (cl's runtime: a fast fail, exit code
 # 0xC0000409), as 64 programs of eh.ps1 do on purpose, then ends at once with the same exit code. Without it Windows

@@ -80,7 +80,7 @@ dashed box = base class not defined in the parsed files.
 --text-only      write only the .txt, health and symbol files
 --stdout         print the text report, write nothing
 --health         print the health report, write nothing
---version        print the release (6.1.60) and exit
+--version        print the release (6.1.62) and exit
 --strict         exit code 3 when the health check finds errors (for build scripts)
 -O0 .. -O3       version 3 optimisation level (default -O0)
 --no-compile     skip version 3 and 4
@@ -110,11 +110,48 @@ src\*.cpp        wildcard patterns are expanded by cppparse itself (more than 50
 @list.txt        response file: paths, patterns and options separated by white space (any number per line),
                  a path with spaces in double quotes, as cl's; a line starting with '#' is a comment
 -q               quiet: print only diagnostics (no statistics, no list of the files written)
+
+listings and times (version 6, --compile6):
+--listing=<kinds>  the listing files a unit writes beside its object, with commas between them: ir
+                 (<name>-ir6.txt), opt (-opt6.log), vm (-asm6.txt), asm (<name>6.asm), map (<name>6.map), sym
+                 (-sym6.txt), ast (-ast6.txt), cv (-cv6.txt, with -g); all, which is what is written without the
+                 option, or none, the object alone. CPPPARSE_LIST in the environment sets the kinds for a run
+--times          print one line for each unit with the milliseconds of its phases
 ```
 
 The version 6 outputs (`--parse6`, `--sema6`, `--compile6`) of an input are named after its stem (`two_a.cpp` gives
 `two_a6.obj`, `two_a-ir6.txt`, ...); `-n` names them instead, numbered `name-0`, `name-1`, ... when there are several
 inputs. An output that cannot be written (a missing `-o` directory) is reported and makes the exit code 1.
+
+**Listings** (release 6.1.61). `--compile6` writes up to eight listing files beside a unit's object: the IR before
+and after the passes (`-ir6.txt`), the optimiser's log (`-opt6.log`), the VM64 lowering (`-asm6.txt`), the MASM
+text the object is assembled from (`6.asm`), the object's map (`6.map`), the symbols (`-sym6.txt`), the syntax tree
+(`-ast6.txt`) and with `-g` the CodeView description (`-cv6.txt`). Without `--listing` it writes them all, as every
+release before did; nothing changes for a command line that does not name the option. `--listing=<kinds>` writes
+the kinds named and no other, `--listing=none` the object alone (the last `--listing` on the line counts); a
+listing that is not written is also removed where an earlier run left one, so that no stale file stands beside a
+new object, or beside none where the unit is refused (a unit that stops at a missing include file removes
+nothing, as before). The environment variable `CPPPARSE_LIST` sets the kinds for
+a run without the option, as `CPPPARSE_EH` sets the exception model; the option goes before it. `--parse6` and
+`--sema6` alone write their files as ever: they refuse the option and do not look at the variable, and the test
+scripts take it out of their environment, since they read the listings of their own compiles. The object is the
+same bytes whatever is listed: a listing is text made from what the compiler holds anyway. The
+VM64 lowering is the one piece of work that is done for its listing alone (the version 6 path generates x86-64
+code straight from the IR); it and the three dumps of the IR are not made when their listing is not asked for,
+and the line `compile6: ... instructions` then ends there, without the VM64's two counts. For the compiler's own
+units that is about a quarter of a compile, at every level (measured with `--times`, the less of two runs:
+`Optimizer.cpp` at `-O2` 8.4 s with every listing, 6.4 s with `--listing=asm` or `none`, 46 MB of files against
+12 and none; at `-O3` 32.2 and 22.8 s, 136 MB against 39, and 671 MB of memory against 360; `IrGen.cpp` at `-O2`
+15.6 and 12.1 s, at `-O3` 36.0 and 27.4 s). The gate uses it in one place: the
+self-host compiles its units with `--listing=asm` (`selfhost.ps1`, `CompileOwn`), since the generations compare the
+object and the MASM listing of every unit and nothing reads the rest; its sample, whose five files are compared,
+and the suite keep every listing. So the self-built compiler no longer makes the other listings of its own
+sources at `-O2` and `-O3`; it makes them of the suite's programs at every level (`suite-self`). `--times` prints
+one line for each unit that is compiled: the milliseconds of preprocessing, parsing, semantic analysis, IR
+generation, local optimisation, inlining, the SSA passes, x86-64 code generation and the object writer, by the C
+library's clock (1 ms steps), then what no phase names, the listings among it, and the total. The dumps of the IR
+before and after the passes and the VM64 lowering are counted with the listings, not with the code; the dump of
+the SSA form, where the IR is listed, is in the SSA figure.
 
 ## Version 2: health checker
 
@@ -399,9 +436,10 @@ must find every cppparse frame, and the registers it restores in the ml64 frame 
 
 These run in four models (setjmp, table, and each mixed with the other in `probe-mix.cpp`) at `-O0` to `-O3`.
 Each output must equal the cl build's. That reference is built with `/EHa`, because cl 19.52 (preview)
-miscompiles a throw out of a recursion with destructors under `/EHsc` at `/O1` and above, and with
-`/Zc:implicitNoexcept-`, C++98's destructors that may throw. `terminate.cpp`, a whole program, checks that an
-exception leaving a destructor run by the stack unwinding calls terminate (the output and the exit code of cl's
+miscompiles a throw out of a recursion with destructors under `/EHsc` at `/O1` and above, with
+`/Zc:implicitNoexcept-`, C++98's destructors that may throw, and with `/Ob0`, so that each call of `probeDeep` keeps
+the frame the unwind walk counts (cl 19.44 inlines one at `/O2`, row G274). `terminate.cpp`, a whole program, checks
+that an exception leaving a destructor run by the stack unwinding calls terminate (the output and the exit code of cl's
 build, table and setjmp models at `-O0` and `-O2`); so does `terminate-catch.cpp` for a copy constructor that
 throws while it initializes a by-value catch parameter.
 
@@ -608,22 +646,29 @@ Debug and Release, `/W4 /permissive-` with warnings as errors, output in
 `cppparse\`; `include\`, `platform\`, `libcpp\`, `runtime\`, `docs\` and this
 README appear in Solution Explorer as non-compiled items, each under a filter
 of its folder's name (`cppparse.vcxproj.filters`). Every list is a wildcard,
-so a new file is picked up without editing the project. The project names the v143 toolset; a
-newer Visual Studio retargets it on opening, and MSBuild builds it with
-`/p:PlatformToolset=<installed toolset>`:
+so a new file is picked up without editing the project. The project names the v143 toolset, the reference
+compiler's (below); Visual Studio 2026 builds it as it is where its v143 build tools are installed (the installer's
+component `Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64`), and without them offers to retarget it, and
+MSBuild builds it with `/p:PlatformToolset=<installed toolset>`:
 
 ```
 msbuild cpp\cppparse.sln /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145
 ```
 
-**The reference compiler.** The scripts build cppparse and every cl-built reference with the toolset Visual
-Studio defaults to (`VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt`, its newest release toolset), and
-with the newest toolset folder that holds `cl.exe` only where that file names none (`scripts\toolset.ps1`,
-`build-cppparse.ps1`, `build.ps1`). Up to 2026-12-11 that was cl 19.52.36725, the compiler the rows of
-`docs/next-targets.md` were measured against; on that day Visual Studio 18.12 replaced it with cl 19.52.37029
-(toolset 14.52.37025) and installed the preview toolset 14.53.36930 beside it. The preview is not used: cl
-19.53.36930 places a trailing empty base class otherwise than cl 19.52 does (row G193, `examples/sample-layout`),
-and the folder with the highest number, which the scripts took before, is now the preview's.
+**The reference compiler.** The scripts build cppparse and every cl-built reference with cl 19.44.35230 (toolset
+14.44.35207, v143) and the Windows SDK 10.0.26100.0 from release 6.1.53 on, the user's choice of 2026-12-18. The
+scripts that choose a toolset (`scripts\toolset.ps1`, `build-cppparse.ps1`, `build.ps1`) name it in three pins at
+their top: `$VsVersion`, the range of Visual Studio versions vswhere looks in (`[18.0,19.0)`: Visual Studio 2026
+18.13, installed in `C:\Program Files\Microsoft Visual Studio\18\Community`), `$MsvcPin`, the toolset folder (Visual
+Studio's own default, 14.52.37025 with cl 19.52.37032, is not used), and `$SdkPin` (10.0.28000.0 is installed too,
+unused); with a pin of "" they take Visual Studio's default toolset
+(`VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt`) and the newest SDK with the UCRT, and they stop with a
+message where what a pin names is missing. Up to 2026-12-11 the reference was cl 19.52.36725, the compiler the rows
+of `docs/next-targets.md` up to row G192 were measured against, then cl 19.52.37029 (release 6.1.33, rows G193 to
+G271); on 2026-12-18 Visual Studio 18.12 in `D:\Microsoft Visual Studio 2026` was removed. Where cl 19.44 and cl
+19.52 differ, the rows say so (row G193: where a trailing empty base class lies, which cppparse takes from cl 19.44
+since release 6.1.53, so that its older objects and cl 19.52's differ from it there; rows G272 to G274: a copy a
+conditional may elide, the static initialisation of aggregates with reference members, an inlined call).
 **The self-host owns its runtime** (row P1 stage 3, level 1 of `docs/design-selfhost.md`). `selfhost.ps1` compiles
 `runtime/cppparse_rt.cpp` with the compiler of each generation, at the generation's `-O` and always `--eh=table` (the
 object has no construct of a model and so no mark), into the folder beside libcpp's object: every object of
@@ -644,21 +689,327 @@ From 6.1.8 (2026-12-03) every commit on main is the next 6.1.x release, tagged `
 
 **Release gate.** `sandbox\scripts\harness.ps1` runs the release checks in order, each in its own PowerShell
 process, prints one `PASS` or `FAIL` line per check with its time (a failure also prints the end of its log; the
-logs are in `sandbox/out/harness/`) and exits 0 only when every check that ran passed: the suite (`build-cppparse.ps1`),
+logs are in `sandbox/out/harness/`) and exits 0 only when every check that ran passed: `guardcheck.ps1` (the guard,
+below), the suite (`build-cppparse.ps1`),
 `selfhost.ps1 -Lvl 0` and `-Lvl 2`, each followed by the relink of its objects with GRIDE's link (`selfhost.ps1
 -Linker gride -Relink`, below), `selfhost.ps1 -Lvl 0 -G` and `-Lvl 2 -G` (both generations with `-g`, generation two identical), `-Lvl 0 -G2` (with `-g2`),
 the suite under the `-O2` self-built compiler as GRIDE's link made it and as
 Microsoft's did (`build-cppparse.ps1 -Exe out\selfhost-gride\cppparse-self.exe`, then `-Exe
 out\selfhost\cppparse-self.exe`), `mix.ps1`, `maps.ps1`, `cprog.ps1`, `matrix.ps1`, `strict98.ps1`, `lib.ps1` and `life.ps1` at
-`-Lvl 0` and `-Lvl 2`, `eh.ps1` (twice: with cl's and with cppparse's object of the runtime), `target.ps1`, `replace.ps1`, `mapcompare.ps1` and `crc32.ps1`. When the suite or a self-host check fails, the
-checks after it are reported as not run. `-Quick` runs the suite and `selfhost.ps1 -Lvl 0` only (about 9
+`-Lvl 0` and `-Lvl 2`, `eh.ps1` (twice: with cl's and with cppparse's object of the runtime), `target.ps1`, `replace.ps1`, `mapcompare.ps1` and `crc32.ps1`; from 6.1.60 `random.ps1` runs after the suite (the random run, below). From 6.1.62 `bench.ps1` runs after the suite under the self-built compiler (the benchmark check, below; not with `-Eh`). When the guard, the suite or a self-host check fails, the
+checks after it are reported as not run. `-Quick` runs the guard, the suite and `selfhost.ps1 -Lvl 0` only (about 9
 minutes on 12 threads; the whole harness about 21 before the checks under GRIDE's link, which add about five).
 `sandbox\scripts\gate.ps1` is the gate before a release commit or tag:
 the worktree must be clean (`git status --porcelain` empty) before and after the harness, and the harness must
-pass; it exits 0 only then (`-Quick` and `-RequireGride` are passed on).
+pass; it exits 0 only then (`-Quick`, `-RequireGride`, `-RequireBench` and `-SelfhostO3` are passed on; `-Quick` leaves the `-O3`
+check out). `-SelfhostO3` adds `selfhost.ps1 -Lvl 3` as the last check: both generations at `-O3`, generation two
+identical (about 23 minutes). The gate of a release that gets both runs, in the default model and with `-Eh cl`,
+uses it in both (from 6.1.58).
 
 ```
-powershell -ExecutionPolicy Bypass -File cpp\sandbox\scripts\gate.ps1 [-Quick] [-RequireGride]
+powershell -ExecutionPolicy Bypass -File cpp\sandbox\scripts\gate.ps1 [-Quick] [-RequireGride] [-RequireBench] [-SelfhostO3]
+```
+
+**The guard** (release 6.1.59). A fault in the compiler once made it take 39 GB of memory and brought the machine
+down (row G211 is of that kind). Since then no `cppparse.exe` and no program it compiled is started outside a
+guard, and from this release the guard is the repository's: `sandbox\scripts\guard.ps1`, which the scripts
+dot-source. It has two parts.
+
+- A job. `harness.ps1` puts its own process into a Windows job object before its first check: a group of
+  processes with limits that the system itself enforces. Each process of the job may commit 3 GB (`-GuardMB`
+  changes it), and all of them together 8 GB (`-GuardTotalMB`), since the suite runs as many compilers at a
+  time as there are processors. A process that a process of the job starts is in the job from its first
+  instruction, so every compiler and every test program of every check is held, with no change to the checks'
+  scripts, and none can be forgotten. The system refuses the allocation that would pass a limit: `malloc`
+  returns 0 and `operator new` throws, so the compiler ends with its own message for memory that ran out. Each
+  check's process is put into a job of its own inside that one. Its line then tells the highest memory one of
+  its processes took and the highest of all its processes together; the check is ended with all it started when
+  it passes its time limit (sixty minutes; ninety for `selfhost-O3`); and what it leaves running is ended before
+  the next check starts. The time limit is the harness's own wait by the clock: a job's own time limits count
+  processor time, which a program that waits never spends. A process of the job that ends by an exception nobody
+  handles ends at once, with the exception's code as its exit code: no dialog holds a check whose program faults.
+  A program that ends by `abort()` is not covered by that: Windows Error Reporting handles its end first, which
+  takes 3 to 7 seconds on this machine and took 20 while it could not reach its server; 64 programs of the `eh`
+  check end so on purpose, and the check ran 1,552 s in place of 370 in release 6.1.60's first gate. From that
+  release every script sets the error mode "no fault dialog" (`SetErrorMode`; in `toolset.ps1`, which each
+  dot-sources) for the programs it starts, and such a program ends at once with the same exit code. The `eh` check
+  then takes 140 s.
+  A check fails when the system refused one
+  of its processes memory at a limit, when a process came within 16 MB of the limit per process, when it passed
+  its time limit, when it could not be put into its job, or when what it left running could not be ended. The
+  refusals are the job's own messages, counted: so a refusal at the limit for all together shows, and one of a
+  process far below its limit that asks for much at once. The system does not promise to deliver every such
+  message, so the 16 MB rule stands beside the count. Measured before the
+  release, in a run of the whole harness with the limit per process at 4 GB: the largest process is the folder
+  scan of the suite's test 2, the old pipeline over the whole `cpp` folder, with 2,160 MB (the same to 2 MB in
+  seven runs), which leaves 900 MB; the largest compile of the `-O3` self-host takes 1,515 MB, of the `-O2`
+  self-host 750 MB, cl 334 MB, link 290 MB. In the gate of the release all processes of a check together took
+  2,697 MB at most (`suite-self-gride`).
+  Every run prints its own figures.
+  When the harness is ended, everything it started ends with it; so start it as a process of its own, as above.
+  Link's `mspdbsrv.exe`, which the suite's `/DEBUG` links start, is ended with its check like every other leftover:
+  run no MSBuild and no `/DEBUG` link of your own on the machine while a gate runs, it could lose the server.
+- `Invoke-Guarded <program> <arguments>` runs one program and ends it when its private bytes pass a limit (3 GB)
+  or after a time (120 s), looking every 250 ms. It gives the output, stdout and stderr also apart, and the exit
+  code (-998: ended by the guard) and writes a `RUNAWAY` line to `sandbox\out\runaway.log`. It is for a script
+  that starts programs one by one and wants a time limit for each; it sees a program's memory only when it
+  looks, where the job refuses it.
+
+The harness's first check, `guard` (`guardcheck.ps1`, also with `-Quick`), shows that both hold, with
+`examples\sample-guard\runaway.cpp`, a program that takes memory without end or runs for ever: in a job of
+512 MB around a PowerShell that knows no guard, `malloc` is refused below the limit, the job counts the refusal,
+`operator new` without a handler ends the program by its unhandled exception, and a write through a null pointer
+ends it at once with the fault's code; a limit for the whole job is
+kept; a job that is ended, or whose handle is closed, leaves nothing running; `Invoke-Guarded` ends both kinds;
+and the check's own job has the harness's limits and flags, and a program it starts is refused memory at the limit
+per process. When `guard` fails the harness stops, since it would start everything else under a guard that does
+not hold. The check goes to the limit on purpose and is exempt from the two memory rules above; in their place
+the harness must itself have counted the refusal the check met at the limit, which shows that it would count a
+compiler's. What the check could not try (the last proof needs the limit and 1 GB more of free commit on the
+machine) is a note in its log and is named on its line.
+
+`sandbox\scripts\probe.ps1` is the way to try one source file against cl outside the suite: it builds the file
+with cl and with cppparse at the levels and in the exception models named, runs the programs, and compares what
+they write to stdout, what to stderr and their exit codes, to the letter; every compile by cppparse and every
+program runs under `Invoke-Guarded`.
+
+```
+powershell -ExecutionPolicy Bypass -File cpp\sandbox\scripts\probe.ps1 -Source x.cpp [-Exe <compiler>] [-Opts "-O0,-O2"] [-Ehs table,sjlj,cl] [-Lib] [-Tables] [-Show] [-Quiet] [-ClOd]
+```
+
+**The random run** (release 6.1.60). The harness's check `random` (`sandbox\scripts\random.ps1`, after the suite;
+in the default run and in `-Eh cl`, not with `-Quick`) builds programs that generators write, with cl `/Od` and
+with cppparse at `-O0`, `-O1`, `-O2` and `-O3`, runs them all, and requires of cppparse's programs what cl's
+writes to stdout and to stderr and its exit code, to the letter. The optimiser's faults of rows G295 to G305 were
+of a kind that only running programs shows: the code they left was well formed and wrong. The generators are in
+`sandbox\random\`: `gen.py` from the review of release 6.1.58 (functions over integers of every width, pointers
+and references, a struct, a union, bit-fields, a class iterator, loops with `break` and `continue`, `switch`, `try`
+with `throw` and a destructor; each hashes all its variables) and seven of lane wrong-code-12, each written for the
+faults it met: `rnd.py` (classes of one word), `rndi.py` (ints, references and pointers to them) and `rndp.py`
+(ints alone),
+`rnda.py` and `rndt.py` (moving pointers, overlapping members, addresses, handlers), `rndm.py` (guarded divisions,
+unions, volatile objects, many loop shapes) and `rndg.py` (`goto`, `switch`, counters that wrap, handlers that
+throw again). The programs keep to what C++98 defines but for a few forms, used on purpose, for which cl gives
+one result at every level and cppparse promises the same; each generator names its own: a union's member read
+after another was written, an object's bytes read and written through `unsigned char` (in `rnda.py` and `rndt.py`
+also an int through `short` and `unsigned`, and a pointer moved from one member of a struct to the next), a
+conversion to a signed type that cannot hold the value, a right shift of a negative value. The fixed set and 583 programs
+beyond it were built with clang's `-fsanitize=undefined` (the clang Visual Studio brings) and run: after six
+forms were mended in the generators all 671 are clean, and clang's programs print what cl's print
+(`sandbox\random\known.txt` has the record). The sanitiser does not see the forms used on purpose.
+
+There are two sets. The fixed set is the same in every run: seeds 1 to 60 of `gen.py` (ten functions each; also at
+`-O2` with `--eh=sjlj`) and seeds 1 to 4 of each of the others (30 to 60 functions each). The new set is 120 seeds
+of `gen.py` and two of each of the others, numbered from the commit the tree is built on: the first six hex digits
+of `git rev-parse HEAD`; outside a git checkout, of the CRC32 of `crc32.txt`. While a release is being made HEAD
+is the release before it, so every run and every gate of one release meets the same programs, also after a seed
+that the run found was entered in `known.txt`, and the next release meets new ones. (Numbered from the tree's own
+hash, entering a seed would change the number, the next run would meet other programs, and the gate would not
+settle.) The log names every seed; `-Commit <hash>` runs a commit's new set again and
+`-Seeds gen:17,rndi:11193046001` single programs (a failure's line ends with the `-Seeds` that repeats it). The
+script names no exception model, so `harness.ps1 -Eh cl` tests cl's. Before a release's gate `random.ps1` is run
+alone on the staged tree, and what it finds is classified and entered; a gate must end with no failure. The whole check is 286 or 287 programs with today's `known.txt` and takes about five minutes in four processes
+(measured: 288 to 295 s, and half a minute more where a failure is reduced).
+
+A program fails when cppparse's build at a level writes other output or ends with another exit code (`DIFF`, with
+the functions whose lines differ), when cppparse refuses it or the guard ends the compile (`COMPILE`), when the
+guard ends its program (`GUARD`), and when cl refuses the program or cl's own program fails (`GENERATOR`: a fault
+of the generator). Where cppparse's four levels agree with one another and only cl `/Od` differs, cl `/O2` is
+asked as a second oracle. When it sides with cl `/Od` the program fails. When it prints what cppparse prints at
+all four levels, cl `/Od` stands alone, and the line says `ORACLE`. `ORACLE` means that the reference is wrong
+there, not cppparse: five builds by two compilers print one output and cl `/Od` another. It is not a pass of
+something unknown: the program is printed and counted on the check's line (and reduced with `-ReduceOracle`,
+outside the gate), each such seed is looked at,
+and when it is cl's fault it goes into `known.txt` with what cl does and is named in the release's report (when it
+is a form of the generator that the two compilers do not promise alike, the generator is mended). Such a program
+does not fail the check. The first runs of the check met four of one kind, and a fifth where cl is wrong at
+every level and the line therefore says `DIFF`: in a catch handler cl 19.44.35230 does not truncate a value to
+32 bits before it widens it again, `(u64)(u32)(a 64-bit value)`: at `/Od` where the result is shifted, at `/Od`,
+`/O1` and `/O2` where it is multiplied (row G321 of `docs/next-targets.md`; `known.txt` has the five seeds). clang
+and cppparse at every level agree with one another there, and cl's own program gives the right value when the
+expression is taken apart. The first real failure of each generator is reduced
+(`sandbox\scripts\reduce.ps1`: it removes lines and brace blocks from the function that differs while the
+failure stays, and starts no candidate after 120 s; an aid, not a minimum) and printed; the files of every failure stay in
+`sandbox\out\random`. `sandbox\random\known.txt` lists seeds that fail through an open row of
+`docs/next-targets.md`, each with the kind of its failure, its levels and where wanted its functions, and seeds
+where cl `/Od` stands alone:
+they are part of the fixed set; a failure of the kind and at the levels the line names is printed as known and
+fails nothing, any other failure of the seed fails, and a known seed that passes is named, so that the list
+shrinks. A failure in the fixed set blocks a release: it passed in the release before. A failure in the new
+set blocks until it is classified with the release before's compiler: if that fails too the fault is old, gets a
+row, its seed goes into `known.txt`, and the row is the next lane's first item; if not, the release caused it.
+With the compiler of release 6.1.55 the check fails on every program of `rndi.py` at `-O1` to `-O3`, two of them
+ended by the guard: row G295, which every release from 6.0 to 6.1.55 carried through the gate.
+
+```
+powershell -ExecutionPolicy Bypass -File cpp\sandbox\scripts\random.ps1 [-Set fixed|new|all] [-Seeds <generator>:<seed>[:<model>[:<levels>]],...] [-Commit <hash>] [-Exe <compiler>] [-Workers 4] [-NoReduce] [-ReduceOracle] [-Keep]
+powershell -ExecutionPolicy Bypass -File cpp\sandbox\scripts\reduce.ps1 -Source prog.cpp [-Function 3] [-Opt -O2] [-Eh sjlj] [-Kind diff|compile] [-Seconds 120]
+```
+
+**Output is compared to the letter** (release 6.1.60). PowerShell's `-eq` on two strings ignores case, and so does
+`Compare-Object`. The suite and the checks compared a program's output with cl's that way, so a program that
+printed `a` where cl prints `A` passed. Every such comparison is now `-ceq`, `-cne` or `Compare-Object
+-CaseSensitive`, and `-cnotcontains` where a list of decorated names is looked up in cl's (the lists made with
+`Sort-Object -Unique -CaseSensitive`, which else takes two names that differ in case for one): in
+`build-cppparse.ps1` (the programs against cl, the listings and name lists against cl's), in `eh.ps1`, `ehx.ps1`,
+`cprog.ps1`, `matrix.ps1`, `replace.ps1` and `target.ps1`. Nothing differed, in the default model and in cl's.
+Patterns (`-match`) still ignore case, and so do the membership tests of file names.
+
+**The benchmark check** (release 6.1.62). The harness's check `bench` (`sandbox\scripts\bench.ps1`, after
+`suite-self`; in the default run, not with `-Eh` and not with `-Quick`) says whether a release made the code
+cppparse writes slower or larger, or the compiler itself slower. It compares a build with the figures in
+`sandbox\bench\baseline.txt`. It makes no program faster: it is the measure the phases after phase 0 are held to.
+
+- *Kernel times.* `examples\bench\` holds the twelve programs of the review of release 6.1.58: 179 small kernels,
+  each an `int f(int n)` that returns a checksum. `bench.h` calls a kernel through a volatile pointer and takes the
+  least of nine samples of 20 ms. Fifteen kernels out of ten of the programs are the gate set (the table below).
+  Each stands for a loss a later phase means to mend, or for something that is good today and must stay so. cl
+  `/O2` builds a program once; its kernel runs twelve times. cppparse builds the program at `-O2 --eh=table`, and
+  its kernel is timed at sixteen places: the kernel function's body is moved by 0, 4, 8 and 12 bytes
+  (`scripts\nops.py` puts nops behind the prologue in the listing, and cppparse's own assembler makes the object),
+  and each of the four objects is linked behind a pad of 0, 16, 32 and 48 bytes of code. One run at each place.
+  A kernel's figure is r, the least time of cppparse's code over the least time of cl's. Every run's checksum
+  must be cl's.
+- *Code bytes* of the ten kernel objects cppparse writes (their code sections). These are exact.
+- *The compiler as a program.* `sandbox\cppparse.exe`, built by cl `/O2`, and `out\selfhost\cppparse-self.exe`,
+  built by itself at `-O2`, compile `sandbox\bench\unit.i` at `-O2` with `--listing=none`, three times in turn. The
+  unit is frozen: what `cppparse -E` prints for `middle\Optimizer.cpp` of release 6.1.58 (343 KB; the extension
+  `.i` keeps it out of a folder scan). q is the self-built compiler's least time over the cl-built one's; the two
+  objects must be the same bytes. Beside it stands the ratio of the two exes' `.text` sections.
+
+| Kernel | r | Stands for | Kernel | r | Stands for |
+|---|---|---|---|---|---|
+| int.sum_index | 8.81 | array loops (items 1.7, 1.9, vectors) | br.switch_dense | 0.68 | ahead of cl today |
+| int.crc32 | 1.52 | plain integer code | virt.mixed | 1.01 | at par today |
+| int.divmod | 9.12 | division by constants (1.10) | str.copy_buf | 26.8 | the library's `copy` (1.1) |
+| fp.horner | 7.59 | xmm copies (1.2) | str.sort | 1.91 | inlining, iterators |
+| fp.matmul_ijk | 2.17 | floating-point loops (1.3) | cont.map_insert | 2.86 | a container; `-O3`'s loss (1.6) |
+| call.small_class | 12.4 | class objects in registers (phase 3) | eh.dtor_in_loop | 1.94 | exception regions (phase 2) |
+| call.fib | 1.58 | calls, prologues | mix.dm_mul | 1.71 | the matrix product of row G313 |
+| struct.copy16 | 6.80 | block copies (1.5) | | | |
+
+r is cppparse `-O2` over cl `/O2` in release 6.1.62, the baseline's figure; the geometric mean of the fifteen is
+3.39, the median 2.17. The items are those of the review's scheme.
+
+Two things move a kernel's time while its code stays the same, and the check is built round both.
+
+*The place.* Where a tight loop lies changes its time by itself. The review found 0.55 to 1.5 between two builds
+of one kernel; measured for the design of this check, a kernel timed at 64 places differs by 1.09 to 1.55 between
+its slowest and its fastest place. A check that compared one build with a baseline would fail by chance at any
+margin below a half. The least of sixteen places takes the place out (to 1 % for thirteen kernels of the design's
+set, 3 % for `virt.mixed`). The shift moves the kernel's own function. Where a kernel's time is in a function
+with a section of its own (the library's templates: the `copy` of `str.copy_buf`, `str.sort`,
+`cont.map_insert`), that function lies where the pads and the 16 bytes a shifted object may grow put it: four
+places, not sixteen. The script checks what it relies on: the assembler makes the compiler's code again from
+the unchanged listing, byte for byte; an object with nops has other code, of the same size or 16 bytes more;
+the pads move the kernel by 16, 32 and 48 bytes (read from the link maps).
+
+*The processor's speed.* It does not run at one speed: while another core works it steps down by 3, 6 or 9 %,
+for one run or for a minute. On the quiet machine a quarter to a third of the single runs of a kernel program
+are a step or more below the full speed (measured: 66 of 240 runs), and after a heavy job the steps come in
+stretches: the first baseline, written straight after a self-host, had cl's programs 9 % slow for a minute and
+single kernels 6 % off. The least time is the full speed only when some run of cl's program and some run of
+cppparse's code had it. So the timing goes in four rounds over the set, one shift a round, and a kernel's runs
+are spread over all of it. A visit to a kernel is cl's program three times, then the four pads. cl's program is
+the same bytes in every run, so its time tells what the machine did: a visit in which it stayed more than 2.5 %
+above its best is made again, at most twice. Every timed program runs alone on one logical processor at high
+priority, the last physical core, which the script finds from the machine; a program that could not be put
+there is a failure.
+
+The design named `struct.swap` for block copies; the set has `struct.copy16`. cppparse's code swaps through a
+temporary on the stack, and whether a store there meets a load of the array depends on where the system puts
+the stack of that process: its r was 7.0 or 7.5 from one run of the check to the next, on unchanged code.
+
+Measured for this release, on unchanged code. With the first procedure (kernel by kernel, no visit made again)
+three runs in turn had single kernels up to 6 % from a baseline written straight after a self-host, and
+`struct.swap` 6 % from itself. With the procedure above three runs in turn had fourteen kernels between 0.992 and
+1.007 of their baseline (`struct.swap`, then still in the set, 1.04 to 1.08), and with the set as it is three runs
+had every kernel between 0.982 and 1.013 and D between 0.999 and 1.001; q lay between 0.991 and 1.006 in six runs.
+Against that stand the margins: 2 % for the set, 12 % for a kernel, 4 % for q. The baseline was written on the
+quiet machine; in a gate the check follows ten minutes of the suite on every processor.
+
+The rule. With d(k) = r(k) now / r(k) in the baseline, and D the geometric mean of d over the fifteen:
+
+- A loss fails the check: D above 1.02; one d(k) above 1.12; the code bytes of the ten objects together more
+  than 2 % up, or of one object more than 10 %; q more than 4 % up; the `.text` ratio more than 3 % up.
+- A gain beyond the same margins fails it too, with "the baseline is stale": a loss could otherwise hide behind an
+  earlier gain. `bench.ps1 -Write` then writes the figures that moved, and the baseline goes into the commit that
+  brings the gain. So `bench.ps1` is run alone before a release's gate; inside the harness the check only compares.
+- A second look comes before either. A kernel outside its margin is timed again at 64 places (its body moved by 0
+  to 15 bytes, behind each pad) against 32 runs of cl's program, and counts only when it is still outside the
+  baseline's figure for 64 places. The set is timed a second time, and each kernel's least of both counts. q
+  gets five more rounds. Code bytes get none.
+- Else the check passes and the baseline stays. Small steps add up against one baseline until they cross a margin.
+- A differing checksum, a build or a run that fails, a kernel the baseline does not know: a failure, each with its
+  line.
+
+A loss of 20 % on one kernel fails, and one of 3 % on all. A loss of 10 % on one kernel alone passes;
+`bench.ps1 -All` is the finer measure.
+
+The baseline is written by `bench.ps1 -Write` only. It has a line for each kernel (r at the sixteen places and at
+all 64, the two least times, the checksum), for each object (its code bytes), one for q and one for the `.text`
+ratio; each line ends with the release that wrote it. `-Write` rewrites only what moved beyond a gain margin: a
+kernel that gained (when the set gained, every kernel with d below 0.98 at the sixteen places and at the 64), the
+objects that became smaller, q, the `.text` ratio. Every other line keeps its figure, so that a rewrite for one
+gain does not accept a small loss elsewhere. `-Write` refuses while there is a loss beyond the rule, and when the
+build would still be outside the baseline with the new lines in it; it then writes nothing. A kernel whose
+checksum is not the baseline's, and a kernel or an object the baseline has and the set has not, fail the check:
+the baseline is then another program's. A loss is accepted only on the user's word: the
+line then names the row of `docs\next-targets.md` that records the decision (`-Accept <kernel>,..|set|bytes|q|text
+-Row G<n>`). `-Write -Anew` writes every line: the first baseline, another machine, another cl.
+
+The machine. The baseline names the processor it was written on and cl's version. On another processor the check
+is `SKIPPED` (`skipped: baseline of ...`, exit code 77, as a check that needs GRIDE where there is none), which is
+not a pass; `harness.ps1 -RequireBench` and `gate.ps1 -RequireBench` make a skip a failure, the gate on the
+machine the baseline was written on (`-RequireGride` makes every skip a failure, this one too). A baseline
+written with another cl is a failure: cl is pinned. While it times, the script holds a mutex of the machine
+(`Global\cppparse-bench`, `guard.ps1`); `harness.ps1` waits for it before each check and `random.ps1` before its
+run, so that no check of another shell starts beside a timing. It first waits, ten minutes at most, until no
+cppparse, cl or link runs and less than one processor is busy; a machine that stays busy makes the check `skipped:
+machine busy`. The variables `CPPPARSE_VERIFY`, `CPPPARSE_LIST`, `CPPPARSE_G`, `CPPPARSE_EH` and `CPPPARSE_RT` are
+taken out of its environment: it times one build, the same in every run. The log says what the machine did:
+how many visits were made again, and cl's times against those in the baseline.
+
+`bench.ps1 -All` times every kernel of the twelve programs, twice behind each of the four pads, against eight
+runs of cl's program, and prints the ratio's geometric mean and median for each group and for all
+(`out\bench\all.csv` has the kernels). It has no baseline and no verdict; it is the measure for the report at the
+end of a phase. The kernels' bodies are not moved there, so a single kernel's figure has its place in it.
+In release 6.1.62 (the least of eight runs of each, 10 minutes):
+
+| Group | Kernels | Geometric mean | Median | Least | Most |
+|---|---|---|---|---|---|
+| int | 19 | 2.12 | 1.51 | 0.78 | 9.06 |
+| fp | 14 | 2.40 | 1.95 | 1.51 | 7.62 |
+| call | 15 | 2.53 | 2.88 | 1.00 | 12.4 |
+| virt | 7 | 1.29 | 1.06 | 1.02 | 4.26 |
+| struct | 12 | 3.30 | 2.34 | 1.32 | 13.9 |
+| br | 9 | 2.19 | 1.40 | 0.62 | 28.8 |
+| str | 31 | 5.20 | 2.50 | 0.24 | 187 |
+| cont | 35 | 2.17 | 1.50 | 0.37 | 33.1 |
+| mem | 7 | 1.31 | 1.02 | 1.00 | 4.69 |
+| eh | 9 | 1.73 | 1.85 | 0.36 | 4.29 |
+| mix | 15 | 3.46 | 2.51 | 1.41 | 12.7 |
+| io | 6 | 0.50 | 0.64 | 0.17 | 1.05 |
+| all | 179 | 2.49 | 1.90 | 0.17 | 187 |
+
+`bench.ps1 -SelfTest` runs the check, then the rule on changed copies of the baseline (a kernel 20 % above and
+one 20 % below, the set 3 % above, 1 % and 3 % below, an object's bytes, all bytes, q both ways, the `.text`
+ratio, a checksum, a kernel the set has not, another processor) and requires each to be found, and that a
+process the script starts sees none of the variables above. It does not cover `-Write` itself, the skips' exit
+code and `-RequireBench`. `-Exe` names another compiler, also one of before release 6.1.61, `-Self` its
+self-built build, `-Level 3` times the kernels at `-O3`, `-Only` some kernels of the set; these give no verdict.
+Tried before the release: the build against its own baseline passes; lane wrong-code-12's compiler of before
+release 6.1.58 (row G313 slowed the matrix product by a decision) against it shows `mix.dm_mul` at 0.664 of the
+baseline at sixteen places and 0.665 at 64, a gain, the set at 0.974, a gain, and the other fourteen kernels
+between 0.991 and 1.008; the self-test's fifteen cases are found.
+
+The check takes about four minutes: 9 s to build the ten programs with both compilers, three minutes for the
+kernels, 46 s for the compiler as a program. A second look at one kernel takes 40 to 80 s, one at the set three
+minutes. `-Write -Anew` takes 18 minutes, the self-test 10. A commit that changes the optimiser, the back end or the library quotes the check's last line,
+`bench: passed (...)`, in its message.
+
+```
+powershell -ExecutionPolicy Bypass -File cpp\sandbox\scripts\bench.ps1 [-Write [-Anew] [-Accept <kernel>,..|set|bytes|q|text -Row G<n>]] [-All] [-SelfTest] [-Level 2] [-Only <kernel>,..] [-Exe <compiler>] [-Self <compiler>] [-NoUnit] [-RequireBench] [-Keep]
 ```
 
 **GRIDE's link** (row P1, `docs/design-selfhost.md`; stage 0a, 2026-11-20). Microsoft's link is the default of
@@ -801,6 +1152,42 @@ larger functions and fully unrolls loops with a constant trip count of at
 most 8. The folder `examples/sample-opt/` shows each transformation; the test
 checks, for example, that `constants()` folds to `ret #14` at `-O1`,
 `square` is inlined at `-O2` and `unroll()` becomes `ret #6` at `-O3`.
+
+From `-O3` on, loop-invariant code motion takes C++'s type rule (3.10/15) at
+its word: a store of a `float` or `double` changes no `int` or pointer
+member, so `m.cols()` and a vector's data pointer are read once before a loop
+that stores doubles (a matrix product takes about three quarters of the time). It does
+so only for members of a class with a constructor, destructor or copy of its
+own that is in no union, and not in a function with a cast of another
+object's address or reference straight to one of `float` or `double`. A program
+that writes a `float` into an `int` member through a pointer cast elsewhere,
+or through `void*`, which C++ gives no meaning, can get another result than
+from cl at `-O3`: the loop may see the member's old value. Up to `-O2` a store
+may change any object, as with cl. Every release from 6.0 to 6.1.57 took the
+rule at `-O2` as well, and before 6.1.57 without these limits (rows G302 and
+G313): such a program built at `-O2` by one of them can differ from cl's. A
+matrix product at `-O2` takes 1.4 times as long now.
+
+**Wrong code in earlier releases**: every release from 6.0 to 6.1.56 can
+build wrong code from `-O1` up. Release 6.1.56 fixed seven faults of the
+optimiser (rows G295 to G300 and G307 of `docs/next-targets.md`): a variable
+that lives through a loop, or a value read through a pointer or a reference,
+could keep an older or take a newer value. Release 6.1.57 fixes five more
+(rows G301 to G304 and G310): from `-O1` reads of volatile objects and the
+negated `long long` constant -2147483648, from `-O2` divisions, reads through
+a pointer that is not always set and union members in loops, at `-O3` loops
+that were unrolled though they are no plain counted loops; and a crash of the
+compiler, not wrong code, on a constant `INT_MIN / -1` or `INT_MIN % -1` from
+`-O1` (row G305). `-O0` is not affected by any of these; objects built with
+optimisation by those releases should be built again. A cppparse that
+release 6.1.55 built from its own sources at `-O3` never ends on a file that
+defines a class with a virtual function; one built by cl, or by itself at
+`-O0` or `-O2`, is right.
+
+Still open, and at `-O0` too: `volatile` of a member function is lost (row
+G309): in `int f() volatile` the members count as not volatile, so that an
+overload for `int&` is chosen where one for `volatile int&` is right, and
+from `-O2` a loop in it that waits for such a member never ends.
 
 **Lowering** targets a virtual 64-bit machine with eight integer and
 eight floating registers: linear-scan register allocation with spilling,
@@ -1018,7 +1405,7 @@ Everything that is not compiler source sits next to `cppparse/` in the `cpp` fol
 - `libcpp/` (`cout`, `cerr`, `cin`), `runtime/` (the exception runtime, built by cl or by cppparse for the
   Windows target: one source, one object per compiler, without a model's mark; `Build-Runtime` in toolset.ps1 builds
   it by cppparse where `CPPPARSE_RT=cppparse`, the harness's `eh-rtself` runs eh.ps1 so),
-  `examples/` (the test inputs), `docs/`.
+  `examples/` (the test inputs; `sample-guard/` is the guard check's program that takes memory without end), `docs/`.
 
 ## Targets, predefined macros and platform code
 
@@ -1190,7 +1577,12 @@ MSVC without `__declspec(empty_bases)`: an empty base takes no space
 (`struct EB : E { int w; }` is 4 bytes, w at 0), a byte of padding
 separates a base ending with a zero-sized subobject from a following base
 that leads with one (`EM : E, E2 { int w; }` is 8, w at 4), and an empty
-base left at the end of a class sits on its last byte. Bit-fields are laid
+base at the end of a class lies at that end, past the last byte where no
+padding follows (`DE : D8, E {}` is 8, E at 8), as cl 19.44 places it.
+cl 19.52 and cppparse up to release 6.1.52 place it on the last byte (E at
+7): objects compiled by them and by cppparse from 6.1.53 on disagree on
+where such a base lies, so compile everything that shares such a class
+again (row G193). Bit-fields are laid
 out as cl does: a bit-field takes a unit of its declared type's size, the
 next one shares it (from the low bit up) when its type has the same size
 and its bits fit, and a zero-width bit-field closes the unit when it

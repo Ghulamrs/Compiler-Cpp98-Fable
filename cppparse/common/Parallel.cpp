@@ -36,6 +36,11 @@ long millisecondsNow()
 #endif
 }
 
+double millisecondsPrecise()
+{
+    return static_cast<double>(std::clock()) * 1000.0 / static_cast<double>(CLOCKS_PER_SEC);
+}
+
 #ifdef _WIN32
 namespace {
 

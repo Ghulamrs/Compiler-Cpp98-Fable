@@ -50,6 +50,23 @@ int layoutValue(int k)
     return s_values[k];
 }
 
+double deOfE(E* e)
+{
+    return static_cast<DE*>(e)->x;
+}
+
+E* deToE(DE* p)
+{
+    return p;
+}
+
+int deAssign(DEd* p)
+{
+    static_cast<E&>(*p) = E();
+    static_cast<DE&>(*p) = DE(*p);
+    return p->d;
+}
+
 int emSum(const EM* p)
 {
     return p->w + 1;

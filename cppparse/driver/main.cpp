@@ -71,8 +71,8 @@ using namespace cppparse;
 
 namespace {
 
-const char* const kVersion = "6.1.60";   // the release: --version prints it, crc32.txt at the repository root lists the files of it
-const char* const kUsageLine = "cppparse 6.1.60 - C++98 project reader and report generator\n\nusage: cppparse [options] <input>...\n";
+const char* const kVersion = "6.1.62";   // the release: --version prints it, crc32.txt at the repository root lists the files of it
+const char* const kUsageLine = "cppparse 6.1.62 - C++98 project reader and report generator\n\nusage: cppparse [options] <input>...\n";
 
 // -g: the preprocessor tells of every file it reads; each one's SHA-256, of those very bytes, goes into the module's
 // description under the name a line table gives the file, and from there into the object's file table (CvFiles)
@@ -104,7 +104,7 @@ void usage()
         "  <input>          .sln | .vcxproj | .vcproj | folder | header/source files\n"
         "\n"
         "options:\n"
-        "  --version        print the release (6.1.60) and exit\n"
+        "  --version        print the release (6.1.62) and exit\n"
         "  -o <dir>         output directory (default: next to the first input)\n"
         "  -n <name>        base name of the output files (default: input name)\n"
         "  --exclude <dir>  a folder input's scan skips this folder and everything under it (may be repeated;\n"
@@ -165,6 +165,19 @@ void usage()
         "                   line), a path with spaces in double quotes; a line starting with # is a comment\n"
         "  -q               quiet: print only diagnostics (no statistics, no list of the files written)\n"
         "  -h, --help       this text\n"
+        "\n"
+        "listings and times (version 6, --compile6):\n"
+        "  --listing=<kinds>  the listing files a unit writes beside its object, with commas between them: ir\n"
+        "                   (<name>-ir6.txt), opt (-opt6.log), vm (-asm6.txt: the VM64 lowering, which is made for this\n"
+        "                   file alone), asm (<name>6.asm), map (<name>6.map), sym (-sym6.txt), ast (-ast6.txt), cv\n"
+        "                   (-cv6.txt, with -g); all, which is what is written without the option, or none, the\n"
+        "                   object alone. The last --listing on the line counts. A listing that is not written is\n"
+        "                   removed where an earlier run left one. The object is the same bytes whatever is listed.\n"
+        "                   The environment variable CPPPARSE_LIST sets the kinds for a run without the option\n"
+        "  --times          print one line for each unit that is compiled, with the milliseconds of its phases:\n"
+        "                   preprocessing, parsing, semantic analysis, IR generation, local optimisation, inlining, the\n"
+        "                   SSA passes, code generation, the object writer, the listings and the rest, and the total\n"
+        "\n"
         "The version 6 outputs of an input are named after its stem (two_a.cpp -> two_a6.obj); -n names them,\n"
         "numbered (name-0, name-1, ...) when there are several inputs\n";
 }
@@ -235,6 +248,50 @@ void removeUnitOutputs(const std::string& base)
     std::remove((base + "6.asm").c_str());
     std::remove((base + "6.map").c_str());
 }
+
+// The listing files of --compile6: which of them a unit writes beside its object (--listing=<kinds>, CPPPARSE_LIST
+// in the environment). Without either every one is written, as before the option was there. The object is the same
+// bytes whatever is listed: a listing is text made from what the compiler has anyway, and the VM64 lowering, which
+// is made for its listing alone, reads the IR and changes nothing
+enum {
+    ListIr = 1, ListOpt = 2, ListVm = 4, ListAsm = 8, ListMap = 16, ListSym = 32, ListAst = 64, ListCv = 128,
+    ListAll = 255
+};
+struct ListingKind { const char* name; int bit; const char* suffix; };
+const ListingKind kListingKinds[] = {
+    { "ir", ListIr, "-ir6.txt" }, { "opt", ListOpt, "-opt6.log" }, { "vm", ListVm, "-asm6.txt" }, { "asm", ListAsm, "6.asm" },
+    { "map", ListMap, "6.map" }, { "sym", ListSym, "-sym6.txt" }, { "ast", ListAst, "-ast6.txt" }, { "cv", ListCv, "-cv6.txt" }
+};
+const size_t kListingKindCount = sizeof kListingKinds / sizeof kListingKinds[0];
+const char* const kListingWords = "ir, opt, vm, asm, map, sym, ast, cv, all or none";
+
+// "ir,asm" as a set of kinds; false and the word that is none of them
+bool parseListing(const std::string& text, int& set, std::string& bad)
+{
+    set = 0;
+    size_t at = 0;
+    for (;;) {
+        const size_t comma = text.find(',', at);
+        const std::string word = text.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        int bit = -1;
+        if (word == "all") bit = ListAll;
+        else if (word == "none") bit = 0;
+        for (size_t k = 0; bit < 0 && k < kListingKindCount; ++k) if (word == kListingKinds[k].name) bit = kListingKinds[k].bit;
+        if (bit < 0) { bad = word; return false; }
+        set |= bit;
+        if (comma == std::string::npos) return true;
+        at = comma + 1;
+    }
+}
+
+// a listing that is not written leaves no file either: one of an earlier run would be taken for this one's
+void removeUnlisted(const std::string& base, int listing, int kinds)
+{
+    for (size_t k = 0; k < kListingKindCount; ++k)
+        if ((kinds & kListingKinds[k].bit) && !(listing & kListingKinds[k].bit)) std::remove((base + kListingKinds[k].suffix).c_str());
+}
+
+long wholeMilliseconds(double ms) { return static_cast<long>(ms + 0.5); }
 
 } // namespace
 
@@ -315,6 +372,7 @@ int cppparseMain(int argc, char* argv[])
 #endif
     const char* const ehFromEnvironment = std::getenv("CPPPARSE_EH");
     const char* const debugFromEnvironment = std::getenv("CPPPARSE_G");
+    const char* const listFromEnvironment = std::getenv("CPPPARSE_LIST");
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -329,6 +387,15 @@ int cppparseMain(int argc, char* argv[])
         else if (m == "table") copt.eh = EhModelTable;
         else if (m == "cl") copt.eh = EhModelCl;
         else if (!m.empty()) { std::cerr << "error: CPPPARSE_EH=" << m << ": the exception model is sjlj, table or cl\n"; return 2; }
+    }
+    // the listings of --compile6 (--listing=): the environment's CPPPARSE_LIST where the command line says nothing,
+    // else all of them; --times
+    int listing = ListAll;
+    bool listingAsked = false, times = false;
+    bool listEnvironmentBad = false;   // (said only where the variable counts: with --compile6)
+    if (listFromEnvironment && *listFromEnvironment) {
+        std::string bad;
+        if (!parseListing(listFromEnvironment, listing, bad)) { listEnvironmentBad = true; listing = ListAll; }
     }
     // response files (@list.txt) are expanded into the argument list first
     std::vector<std::string> args;
@@ -365,6 +432,12 @@ int cppparseMain(int argc, char* argv[])
         else if (a == "-g2") debugInfo = debugMembers = true;
         else if (a == "-g0") debugInfo = debugMembers = false;
         else if (a == "--sha256") sha256Only = true;
+        else if (a.compare(0, 10, "--listing=") == 0) {
+            std::string bad;
+            if (!parseListing(a.substr(10), listing, bad)) { std::cerr << "error: --listing=" << a.substr(10) << ": '" << bad << "' is no listing; they are " << kListingWords << "\n"; return 2; }
+            listingAsked = true;
+        }
+        else if (a == "--times") times = true;
         else if (a == "--eh=table") copt.eh = EhModelTable;
         else if (a == "--eh=sjlj") copt.eh = EhModelSjlj;
         else if (a == "--eh=cl") { copt.eh = EhModelCl; ehClAsked = true; }
@@ -417,6 +490,10 @@ int cppparseMain(int argc, char* argv[])
         if (ehClAsked) { std::cerr << "error: --eh=cl needs --compile6\n"; return 2; }
         copt.eh = EhModelTable;   // asked for by the environment (CPPPARSE_EH), for the runs that can have it
     }
+    // the listings and the times are the version 6 compiler's
+    if (!compile6 && (listingAsked || times)) { std::cerr << "error: " << (listingAsked ? "--listing" : "--times") << " needs --compile6\n"; return 2; }
+    if (compile6 && listEnvironmentBad && !listingAsked) { std::cerr << "error: CPPPARSE_LIST=" << listFromEnvironment << ": the listings are " << kListingWords << "\n"; return 2; }
+    if (!compile6) listing = ListAll;   // (CPPPARSE_LIST is for the runs that can have it: --parse6 and --sema6 write their files as ever)
     const Target& target = ppOpt.target ? *ppOpt.target : defaultTarget();
     if (compile6 && !target.hasBackEnd) {
         std::cerr << "error: no back end for target " << target.name << " yet: -E, --parse6 and --sema6 work for it, --compile6 does not\n";
@@ -452,8 +529,13 @@ int cppparseMain(int argc, char* argv[])
             // -g: the checksum of every source file, taken from the bytes the preprocessor reads
             SourceChecksums sourceChecksums;
             ppOpt.observer = compile6 && debugInfo ? &sourceChecksums : 0;
+            // --times: the unit's phases in milliseconds; "timed" once the unit was compiled
+            bool timed = false;
+            double msSema = 0, msIr = 0, msLocal = 0, msInter = 0, msSsa = 0, msCode = 0, msObject = 0;
+            const double tStart = millisecondsPrecise();
             Preprocessor pp(ppOpt);
             pp.run(inputs[i]);
+            const double tPreprocessed = millisecondsPrecise();
             ppOpt.observer = 0;   // (every file is read by now; the observer does not outlive this input)
             // the preprocessor's diagnostics (an unterminated comment or #if, a bad #if expression, #error) count as
             // errors of the unit like the parser's
@@ -487,6 +569,7 @@ int cppparseMain(int argc, char* argv[])
             for (size_t k = 0; k < pp.missingIncludes().size(); ++k) if (toLower(pp.missingIncludes()[k]) == "windows.h") winMissing = true;
             if (winMissing) for (int k = 0; kWinTypes[k]; ++k) parser.assumeType(kWinTypes[k]);
             int errors = parser.parse(tu) + ppErrors;
+            const double tParsed = millisecondsPrecise();
             totalErrors += errors;
             cxx::Counts c;
             cxx::countTranslationUnit(tu, c);
@@ -504,6 +587,7 @@ int cppparseMain(int argc, char* argv[])
                 sema::Sema sema(types, program);
                 sema.useArena(arena);   // nodes sema adds must outlive it: the AST dump runs later
                 sema.analyze(tu, pp.files());
+                msSema = millisecondsPrecise() - tParsed;
                 const sema::SemaStats& st = sema.stats();
                 if (!quiet) std::cout << "  sema: " << sema.errorCount() << " error(s); classes " << st.classes << ", functions analysed " << st.functionsDefined << ", variables " << st.variables
                           << ", expressions " << st.expressionsTyped << ", names resolved " << st.namesResolved << ", unresolved " << st.namesUnresolved
@@ -515,7 +599,14 @@ int cppparseMain(int argc, char* argv[])
                 totalErrors += sema.errorCount();
                 std::string base = joinPath(outDir.empty() ? "." : outDir, outName.empty() ? stemName(inputs[i]) : outName + (inputs.size() > 1 ? "-" + intToString(static_cast<int>(i)) : ""));
                 std::vector<std::string> written;
-                if (!outDir.empty() || !outName.empty()) writeOut(base + "-sym6.txt", sema.dumpSymbols(), quiet, written);
+                // the listings of the back end, which a unit that names its outputs or not writes beside its object;
+                // -sym6.txt and -ast6.txt are written with -o or -n only, so only then is one of an earlier run removed
+                const int backEndListings = ListIr | ListOpt | ListVm | ListCv | (copt.x86 ? ListAsm | ListMap : 0);
+                const bool namedOutputs = !outDir.empty() || !outName.empty();
+                if (namedOutputs) {
+                    if (listing & ListSym) writeOut(base + "-sym6.txt", sema.dumpSymbols(), quiet, written);
+                    else removeUnlisted(base, listing, ListSym);
+                }
                 int unsupported = 0;
                 if (compile6)
                     for (size_t k = 0; k < program.symbols.size(); ++k) {
@@ -546,9 +637,11 @@ int cppparseMain(int argc, char* argv[])
                     // unresolved names and error types would reach the linker
                     if (!quiet) std::cout << "  compile6: not compiled, " << (errors + sema.errorCount() + unsupported) << " error(s)\n";
                     removeUnitOutputs(base);
+                    removeUnlisted(base, listing, backEndListings);
                 }
                 else if (compile6) {
                     // version 6 stage 4: IR from the analysed tree, then the shared back end
+                    const double tIr = millisecondsPrecise();
                     IrGen gen(program, types);
                     gen.setFiles(pp.files());   // the functions' source files, for the CodeView line tables
                     // -g: the unit's types and variables described for CodeView while the IR is generated; the object
@@ -569,6 +662,7 @@ int cppparseMain(int argc, char* argv[])
                     gen.setEhModel(copt.eh);                         // table model: a region per object with a destructor (cl's states) instead of flags
                     gen.registerMetadata(x86, copt.msvcNames);   // first: it registers the globals and the dynamic initialisers
                     gen.generate(functions);
+                    msIr = millisecondsPrecise() - tIr;
                     if (!gen.refusals().empty()) {
                         // thread-locals the target refuses (S164, docs/design-selfhost.md 4.1): errors of the unit, nothing is written
                         const std::vector<sema::Diag>& bad = gen.refusals();
@@ -577,6 +671,7 @@ int cppparseMain(int argc, char* argv[])
                                       << "(" << bad[k].loc.line << "): error " << bad[k].code << ": " << bad[k].message << "\n";
                         totalErrors += static_cast<int>(bad.size());
                         removeUnitOutputs(base);
+                        removeUnlisted(base, listing, backEndListings | (namedOutputs ? ListAst : 0));   // (the tree's dump below is not reached)
                         for (size_t k = 0; k < functions.size(); ++k) delete functions[k];
                         continue;
                     }
@@ -586,6 +681,7 @@ int cppparseMain(int argc, char* argv[])
                         for (size_t k = 0; k < bad.size(); ++k) std::cout << "  " << inputs[i] << ": error S132: " << bad[k] << "\n";
                         totalErrors += static_cast<int>(bad.size());
                         removeUnitOutputs(base);
+                        removeUnlisted(base, listing, backEndListings | (namedOutputs ? ListAst : 0));   // (the tree's dump below is not reached)
                         for (size_t k = 0; k < functions.size(); ++k) delete functions[k];
                         continue;
                     }
@@ -602,45 +698,71 @@ int cppparseMain(int argc, char* argv[])
                         }
                         totalErrors += static_cast<int>(bad.size());
                         removeUnitOutputs(base);
+                        removeUnlisted(base, listing, backEndListings | (namedOutputs ? ListAst : 0));   // (the tree's dump below is not reached)
                         for (size_t k = 0; k < functions.size(); ++k) delete functions[k];
                         continue;
                     }
                     if (debugInfo) cvFromSema.finish(program);   // every layout is final: the classes' members, the typedef names
                     BackEndOptions bo;
                     bo.optLevel = copt.optLevel; bo.threads = copt.threads; bo.x86 = copt.x86;
+                    bo.irText = (listing & ListIr) != 0;   // the IR's dumps and the VM64 lowering are made for their listings alone
+                    bo.vmText = (listing & ListVm) != 0;
                     BackEndResult br;
                     runBackEnd(functions, &x86, bo, br);
-                    if (!quiet) std::cout << "  compile6: " << gen.functionsGenerated() << " function(s), IR " << br.irBefore << " -> " << br.irAfter << " instructions, assembly " << br.asmInstructions << ", spills " << br.spills << "\n";
+                    msLocal = br.msLocal; msInter = br.msInter; msSsa = br.msSsa; msCode = br.msCode;
+                    if (!quiet) {
+                        std::cout << "  compile6: " << gen.functionsGenerated() << " function(s), IR " << br.irBefore << " -> " << br.irAfter << " instructions";
+                        if (bo.vmText) std::cout << ", assembly " << br.asmInstructions << ", spills " << br.spills;   // the VM64's two counts
+                        std::cout << "\n";
+                    }
                     for (size_t k = 0; k < gen.notes().size() && k < 10; ++k) std::cout << "  note: " << gen.notes()[k] << "\n";
-                    writeOut(base + "-ir6.txt", br.irText, quiet, written);
-                    writeOut(base + "-opt6.log", br.log, quiet, written);
-                    writeOut(base + "-asm6.txt", br.asmText, quiet, written);
-                    if (debugInfo) writeOut(base + "-cv6.txt", cvModule.dump(), quiet, written);
+                    removeUnlisted(base, listing, backEndListings);
+                    if (listing & ListIr) writeOut(base + "-ir6.txt", br.irText, quiet, written);
+                    if (listing & ListOpt) writeOut(base + "-opt6.log", br.log, quiet, written);
+                    if (listing & ListVm) writeOut(base + "-asm6.txt", br.asmText, quiet, written);
+                    if (debugInfo && (listing & ListCv)) writeOut(base + "-cv6.txt", cvModule.dump(), quiet, written);
                     if (copt.x86) {
-                        writeOut(base + "6.asm", br.x86Text, quiet, written);
+                        if (listing & ListAsm) writeOut(base + "6.asm", br.x86Text, quiet, written);
+                        const double tObject = millisecondsPrecise();
                         CoffResult cr;
                         const CvModule* const cv = debugInfo ? &cvModule : 0;
-                        if (!obj) { std::string bytes; assembleCoff(br.x86Text, copt.threads, bytes, cr, cv); }   // only for the map
+                        if (!obj) { if (listing & ListMap) { std::string bytes; assembleCoff(br.x86Text, copt.threads, bytes, cr, cv); } }   // only for the map
                         else if (writeCoffObject(br.x86Text, base + "6.obj", copt.threads, cr, cv)) { if (!quiet) std::cout << "  wrote " << base << "6.obj\n"; }
                         else if (cr.writeFailed) { std::cerr << "error: cannot write " << base << "6.obj\n"; ++g_writeFailures; }
                         else {
                             // the code generator wrote assembly the COFF writer cannot encode: an error of cppparse, not of the
                             // unit; each line names the function and quotes the assembly line, the listing holds the rest
+                            // (and is written for this report where the unit's listings leave it out)
+                            if (!(listing & ListAsm)) writeOut(base + "6.asm", br.x86Text, true, written);
                             std::cerr << "internal error: " << base << "6.obj not written: the code generator produced assembly the COFF writer cannot encode"
                                       << " (an error of cppparse, please report it with the unit; the listing is " << base << "6.asm):\n";
                             for (size_t e = 0; e < cr.errors.size() && e < 10; ++e) std::cerr << "  " << cr.errors[e] << "\n";
                             totalErrors += 1;
                         }
+                        if (obj) msObject = millisecondsPrecise() - tObject;   // (without --obj the assembly is made for the map alone: a listing's work)
                         std::string mapObject = obj ? baseName(base) + "6.obj" : baseName(base) + "6.asm, assembled in memory (no --obj, no object written)";
-                        writeOut(base + "6.map", renderObjectMap(baseName(inputs[i]), mapObject, cr, br.symbolNames), quiet, written);
+                        if (listing & ListMap) writeOut(base + "6.map", renderObjectMap(baseName(inputs[i]), mapObject, cr, br.symbolNames), quiet, written);
                     }
+                    timed = true;
                     for (size_t k = 0; k < functions.size(); ++k) delete functions[k];
                 }
             }
             if (!outDir.empty() || !outName.empty()) {
                 std::string base = joinPath(outDir.empty() ? "." : outDir, outName.empty() ? stemName(inputs[i]) : outName + (inputs.size() > 1 ? "-" + intToString(static_cast<int>(i)) : ""));
                 std::vector<std::string> written;
-                writeOut(base + "-ast6.txt", cxx::dumpTranslationUnit(tu), quiet, written);
+                if (listing & ListAst) writeOut(base + "-ast6.txt", cxx::dumpTranslationUnit(tu), quiet, written);
+                else removeUnlisted(base, listing, ListAst);
+            }
+            if (times && timed) {
+                // one line for a unit that was compiled; what no phase names (the listings, the checks between the
+                // phases) is the rest. The SSA figure holds the dump of the SSA form where the IR is listed
+                const double total = millisecondsPrecise() - tStart;
+                const double named = (tPreprocessed - tStart) + (tParsed - tPreprocessed) + msSema + msIr + msLocal + msInter + msSsa + msCode + msObject;
+                std::cout << "  times (ms): preprocess " << wholeMilliseconds(tPreprocessed - tStart) << ", parse " << wholeMilliseconds(tParsed - tPreprocessed)
+                          << ", sema " << wholeMilliseconds(msSema) << ", IR " << wholeMilliseconds(msIr) << ", local " << wholeMilliseconds(msLocal)
+                          << ", inlining " << wholeMilliseconds(msInter) << ", SSA " << wholeMilliseconds(msSsa) << ", code " << wholeMilliseconds(msCode)
+                          << ", object " << wholeMilliseconds(msObject) << ", listings and the rest " << wholeMilliseconds(total > named ? total - named : 0)
+                          << ", total " << wholeMilliseconds(total) << "\n";
             }
         }
         return totalErrors == 0 && g_writeFailures == 0 ? 0 : 1;

@@ -1,6 +1,6 @@
 # eh.ps1 - unwind tables and exceptions of cppparse-compiled code (examples\sample-eh, driver and ml64 entry in
 # examples\sample-eh-driver).
-#   reference: probe.cpp and probe-mix.cpp compiled by cl /O2 /EHa (C++ exceptions of MSVC)
+#   reference: probe.cpp and probe-mix.cpp compiled by cl /O2 /Ob0 /EHa (C++ exceptions of MSVC)
 #   then for each exception model (sjlj: setjmp frames, table: --eh=table, both mixed: probe.cpp with one model,
 #   probe-mix.cpp with the other, and cl: --eh=cl, cl's own model, in both files: its frames cannot be mixed with the
 #   other two models' where an exception crosses) and each of -O0..-O3, the two probe files compiled by cppparse
@@ -37,7 +37,9 @@ New-Item -ItemType Directory -Force "$out\cl" | Out-Null
 # /EHa: cl 19.52 (preview) with /EHsc or /EHs at /O1 and above crashes on a throw out of a recursion whose frames
 # have destructors (deep() below; a 6-line program reproduces it, clang -O2 and cl /EHa run it correctly)
 # /Zc:implicitNoexcept-: C++98's destructors, which may throw (ehDtorThrow, ehArrays)
-$msg = Build-Program @("/EHa", "/Zc:implicitNoexcept-", "/W4", "/O2", "/Fo$out\cl\", "$drv\driver-eh.cpp", "$src\probe.cpp", "$src\probe-mix.cpp") @("$out\cl\driver-eh.obj", "$out\cl\probe.obj", "$out\cl\probe-mix.obj", "$out\entry.obj", "$out\cppparse_rt.obj") "$out\cl\eh.exe" | Out-String
+# /Ob0: a frame for each call of probeDeep, as the unwind walk counts them (cl 19.44 /O2 inlines probeBig's call of
+# probeDeep and the walk finds 12 frames; row G274)
+$msg = Build-Program @("/EHa", "/Zc:implicitNoexcept-", "/W4", "/O2", "/Ob0", "/Fo$out\cl\", "$drv\driver-eh.cpp", "$src\probe.cpp", "$src\probe-mix.cpp") @("$out\cl\driver-eh.obj", "$out\cl\probe.obj", "$out\cl\probe-mix.obj", "$out\entry.obj", "$out\cppparse_rt.obj") "$out\cl\eh.exe" | Out-String
 if ($LASTEXITCODE -ne 0) { Report "cl reference build" $false $msg; exit 1 }
 $reference = Normalize (& "$out\cl\eh.exe" 2>&1 | Out-String)
 Report "cl reference build runs, ALL OK" ($LASTEXITCODE -eq 0 -and $reference -match 'ALL OK') $reference
@@ -61,11 +63,11 @@ foreach ($m in $models.Keys) {
         $null = $p.Handle
         if (-not $p.WaitForExit(60000)) { $p.Kill(); Report "$m -O$lvl" $false "TIMEOUT"; continue }
         $run = Normalize ((Get-Content "$dir\eh.out" -Raw) + (Get-Content "$dir\eh.err" -Raw))
-        $same = $run -eq $reference
+        $same = $run -ceq $reference
         $detail = ""
         if (-not $same) {
             $a = $run -split "`n"; $b = $reference -split "`n"
-            for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count); $i++) { if ($a[$i] -ne $b[$i]) { $detail = "       line $($i + 1): got '$($a[$i])', cl '$($b[$i])'"; break } }
+            for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count); $i++) { if ($a[$i] -cne $b[$i]) { $detail = "       line $($i + 1): got '$($a[$i])', cl '$($b[$i])'"; break } }
         }
         Report "$m -O${lvl}: output equals cl's (exit $($p.ExitCode))" ($p.ExitCode -eq 0 -and $same) $detail
     }
@@ -94,7 +96,7 @@ foreach ($tn in "terminate", "terminate-catch", "terminate-handler", "purecall",
             $msg = (Link-Program @("$d\${tn}6.obj", "$out\cppparse_rt.obj") "$d\$tn.exe") -join "`n"   # the C runtime named: cppparse's object of the runtime has no /DEFAULTLIB, cl's has
             if ($LASTEXITCODE -ne 0) { Report "$tn $m -O$lvl link" $false $msg; continue }
             $run = Normalize (& "$d\$tn.exe" 2>$null | Out-String)
-            Report "$tn $m -O${lvl}: output and exit code equal cl's ($LASTEXITCODE)" ($run -eq $tref -and $LASTEXITCODE -eq $tcode -and ($tcode -ne 0) -ne ($tn -eq "dtor-catch")) "       got '$run' exit $LASTEXITCODE, cl '$tref' exit $tcode"
+            Report "$tn $m -O${lvl}: output and exit code equal cl's ($LASTEXITCODE)" ($run -ceq $tref -and $LASTEXITCODE -eq $tcode -and ($tcode -ne 0) -ne ($tn -eq "dtor-catch")) "       got '$run' exit $LASTEXITCODE, cl '$tref' exit $tcode"
         }
     }
 }

@@ -16,8 +16,9 @@
 // ---- empty bases (MSVC without __declspec(empty_bases)) -------------------------------------------------
 // An empty class has size 1 but takes no space as a base. Between two bases, the first ending with a
 // zero-sized subobject (an empty base, or a member or base that ends with one) and the second leading with
-// one, a byte of padding keeps the two apart. An empty base that ends up at the very end of the class is
-// placed at its last byte.
+// one, a byte of padding keeps the two apart. An empty base that ends the class is placed at its end, which is
+// the class's size where no padding follows: past the last byte, as cl 19.44 does (row G193; cl 19.52, and
+// cppparse up to release 6.1.52, put such a base on the last byte: DE's E at 7).
 struct E  {};
 struct E2 {};
 struct E3 {};
@@ -30,7 +31,22 @@ struct EE  : E {};                         // size 1
 struct E3b : E, E2, E3 { char c; };        // E2 at 1, E3 at 2, c at 2, size 3
 struct NE  : N, E { int w; };              // E at 4, w at 4, size 8
 struct EN  : E, N { int w; };              // N at 0, w at 4, size 8
-struct DE  : D8, E {};                     // E at 7 (its last byte), size 8
+struct DE  : D8, E {};                     // E at 8, size 8
+struct NEe : N, E {};                      // E at 4, size 4
+struct CE  : C1, E {};                     // E at 1, size 1
+struct DEE : D8, E, E2 {};                 // E at 8, E2 at 9, size 16
+struct ER1 : E {};
+struct ER2 : E {};
+struct ER  : ER1, ER2 {};                  // the same empty class twice: ER2 at 1, size 1
+struct TP  { int i; char c; };             // three bytes of tail padding
+struct TPE : TP, E {};                     // E at 8, size 8
+struct TPF : TPE { char f; };              // f at 8, size 12
+struct DEd : DE { int d; };                // d at 8, where DE's E is, size 16
+struct DEm { char c; DE m; char d; DE a[2]; };   // m at 8, d at 16, a at 24, size 40
+struct DEc : DE, CE, E2 {};                // CE at 8, its E at 9, E2 at 10, size 16
+#pragma pack(push, 2)
+struct DEp : C1, D8, E {};                 // D8 at 2, E at 10, size 10
+#pragma pack(pop)
 struct EEE : EE { int w; };                // w at 0, size 4
 struct EEx : EE, E2 { int w; };            // E2 at 1, w at 4, size 8
 struct FE  : N { E e; };                   // e at 4, size 8; ends with a zero-sized object
@@ -84,6 +100,8 @@ struct PB { PB(); virtual int f() const; int y; };
 struct DP : NP, PB { DP(); int f() const; int z; };                        // PB at 0, NP at 16, z at 20, size 24
 struct DQ : NP, E, PB { DQ(); virtual int g() const; char q; };            // PB at 0, NP at 16, E and q at 20
 struct DR : DQ { DR(); int g() const; int f() const; char r; };            // r at 24, size 32
+struct DS : PB, NP, E { };                                                 // PB at 0, NP at 16, E at 20, size 24
+struct DT : NP, E, PB { };                                                 // the same: PB is laid out first
 
 // ---- a second polymorphic base: secondary vftables and adjustor thunks ----------------------------------
 // Every polymorphic base subobject but the one at offset 0 keeps its own vfptr and gets a table of its own
@@ -192,7 +210,12 @@ void deleteDNArray(DN* p);
     X(sizeof(E3b)) X(LAYOUT_BASE(E3b, E2)) X(LAYOUT_BASE(E3b, E3)) X(LAYOUT_FIELD(E3b, c)) \
     X(sizeof(NE)) X(LAYOUT_BASE(NE, E)) X(LAYOUT_FIELD(NE, w)) \
     X(sizeof(EN)) X(LAYOUT_BASE(EN, N)) X(LAYOUT_FIELD(EN, w)) \
-    X(sizeof(DE)) X(LAYOUT_BASE(DE, E)) \
+    X(sizeof(DE)) X(LAYOUT_BASE(DE, E)) X(sizeof(NEe)) X(LAYOUT_BASE(NEe, E)) X(sizeof(CE)) X(LAYOUT_BASE(CE, E)) \
+    X(sizeof(DEE)) X(LAYOUT_BASE(DEE, E)) X(LAYOUT_BASE(DEE, E2)) X(sizeof(ER)) X(LAYOUT_BASE(ER, ER1)) X(LAYOUT_BASE(ER, ER2)) \
+    X(sizeof(TPE)) X(LAYOUT_BASE(TPE, E)) X(sizeof(TPF)) X(LAYOUT_BASE(TPF, E)) X(LAYOUT_FIELD(TPF, f)) \
+    X(sizeof(DEd)) X(LAYOUT_BASE(DEd, E)) X(LAYOUT_FIELD(DEd, d)) \
+    X(sizeof(DEm)) X(LAYOUT_FIELD(DEm, m)) X(LAYOUT_FIELD(DEm, d)) X(LAYOUT_FIELD(DEm, a[0])) X(LAYOUT_FIELD(DEm, a[1])) \
+    X(sizeof(DEc)) X(LAYOUT_BASE(DEc, CE)) X(LAYOUT_BASE(DEc, E2)) X(sizeof(DEp)) X(LAYOUT_BASE(DEp, D8)) X(LAYOUT_BASE(DEp, E)) \
     X(sizeof(EEE)) X(LAYOUT_FIELD(EEE, w)) \
     X(sizeof(EEx)) X(LAYOUT_BASE(EEx, E2)) X(LAYOUT_FIELD(EEx, w)) \
     X(sizeof(FE)) X(LAYOUT_FIELD(FE, e)) \
@@ -209,12 +232,14 @@ void deleteDNArray(DN* p);
     X(sizeof(AUC)) X(LAYOUT_FIELD(AUC, iv)) X(LAYOUT_FIELD(AUC, fv)) \
     X(sizeof(DP)) X(LAYOUT_BASE(DP, NP)) X(LAYOUT_BASE(DP, PB)) X(LAYOUT_FIELD(DP, z)) \
     X(sizeof(DQ)) X(LAYOUT_BASE(DQ, NP)) X(LAYOUT_BASE(DQ, E)) X(LAYOUT_BASE(DQ, PB)) X(LAYOUT_FIELD(DQ, q)) \
+    X(sizeof(DS)) X(LAYOUT_BASE(DS, NP)) X(LAYOUT_BASE(DS, E)) X(sizeof(DT)) X(LAYOUT_BASE(DT, PB)) X(LAYOUT_BASE(DT, E)) \
     X(sizeof(DR)) X(LAYOUT_BASE(DR, NP)) X(LAYOUT_BASE(DR, PB)) X(LAYOUT_FIELD(DR, r)) \
     X(sizeof(SD)) X(LAYOUT_BASE(SD, SA)) X(LAYOUT_BASE(SD, SB)) X(LAYOUT_FIELD(SD, sd)) \
     X(sizeof(SE)) X(LAYOUT_BASE(SE, SB)) X(LAYOUT_BASE(SE, NP)) X(LAYOUT_FIELD(SE, se)) \
     X(sizeof(VB)) X(sizeof(VD)) X(LAYOUT_FIELD(VD, d)) X(sizeof(VL)) X(sizeof(VX)) X(LAYOUT_BASE(VX, VR)) \
     X(LAYOUT_FIELD(VX, x)) X(sizeof(VN)) X(LAYOUT_FIELD(VN, n)) X(sizeof(VM)) X(LAYOUT_FIELD(VM, m)) X(sizeof(VY)) \
     X(LAYOUT_FIELD(VY, y)) X(sizeof(VZ)) X(LAYOUT_BASE(VZ, VX)) X(LAYOUT_FIELD(VZ, z)) \
+    X(sizeof(VE)) X(LAYOUT_BASE(VE, E)) X(sizeof(VF)) X(LAYOUT_BASE(VF, E)) X(LAYOUT_FIELD(VF, f)) \
     X(sizeof(VNB)) X(sizeof(VNC)) X(sizeof(VNE)) X(sizeof(VNF)) X(LAYOUT_BASE(VNF, VNE)) X(LAYOUT_FIELD(VNF, f)) X(sizeof(VNG)) \
     X(sizeof(int MP::*)) X(sizeof(int (MP::*)() const)) X(sizeof(int MQ::*)) X(sizeof(int (MQ::*)() const)) X(sizeof(int VL::*)) \
     X(sizeof(int (VL::*)() const)) X(sizeof(MH)) X(LAYOUT_FIELD(MH, x)) X(sizeof(RC)) X(LAYOUT_BASE(RC, RB)) X(LAYOUT_FIELD(RC, c)) \
@@ -237,6 +262,9 @@ struct VR : virtual VB { int r; VR() : r(3) { g_vbLog = g_vbLog * 10 + 3; } ~VR(
 struct VX : VL, VR { int x; VX() : x(4) { g_vbLog = g_vbLog * 10 + 4; } };   // the diamond: one VB, at 40
 struct VN : C1, virtual VB { short n; VN() : n(9) {} };                         // vbptr at 8, n at 18
 struct V2 { double q; V2() : q(2.5) {} };
+// an empty base that ends the non-virtual bases is moved past the class's own vbptr with the members
+struct VE : N, E, virtual VB { };                                              // vbptr at 8, E at 16, VB at 16
+struct VF : E, virtual VB { char f; };                                         // vbptr at 0, E at 8, f at 8, VB at 16
 struct VM : virtual VB, C1, virtual V2 { int m; VM() : m(5) {} };              // VB at 24, V2 at 32
 struct VY : VX { int y; VY() : VB(), y(6) {} };                                // the most derived class names VB
 struct VZ : C1, VX { int z; VZ() : z(8) {} };                                  // shares VX's vbptrs at 8 and 24
@@ -375,6 +403,9 @@ int layoutValue(int k);
 extern EM g_em;
 extern NE g_ne;
 int  emSum(const EM* p);                   // w read through cppparse's view of EM
+double deOfE(E* e);                        // cl's E of a DE, converted back to it: x
+E*   deToE(DE* p);                         // the E of a DE as cppparse finds it
+int  deAssign(DEd* p);                     // assigns to the E at the end of the DE: d, behind it, stays
 int  evalGet(EVal& v, int set);            // stores set, assigns to the E subobject, reads v back through EVal*
 
 // bit-fields and anonymous members written and read by cppparse's code, checked by the driver through cl's

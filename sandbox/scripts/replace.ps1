@@ -66,7 +66,7 @@ foreach ($L in $linkers) {
     foreach ($c in $cases) {
         $r = LinkRun $L "$o\probe-$($L.Short).exe" ($c.In + $ms) @()
         $got = if ($r.Linked) { $r.Text.Trim() } else { "no exe: $($r.Message)" }
-        Verdict $L "$($c.Title): $($c.Want)" ($r.Linked -and $r.Code -eq 0 -and $got -eq $c.Want) "it is $got"
+        Verdict $L "$($c.Title): $($c.Want)" ($r.Linked -and $r.Code -eq 0 -and $got -ceq $c.Want) "it is $got"
     }
 }
 # GRIDE's runtime under the same objects (level 3 of row P1): its libraries define nothing named probe_which, the
@@ -75,7 +75,7 @@ $L = $linkers[1]
 foreach ($c in @($cases[0], $cases[2])) {
     $r = LinkRun $L "$o\probe-grt.exe" ($c.In + $grt) @("/NODEFAULTLIB")
     $got = if ($r.Linked) { $r.Text.Trim() } else { "no exe: $($r.Message)" }
-    Verdict $L "on GRIDE's runtime, $($c.Title): $($c.Want)" ($r.Linked -and $r.Code -eq 0 -and $got -eq $c.Want) "it is $got"
+    Verdict $L "on GRIDE's runtime, $($c.Title): $($c.Want)" ($r.Linked -and $r.Code -eq 0 -and $got -ceq $c.Want) "it is $got"
 }
 
 Write-Host "=== libcpp's allocation functions: the program's where it defines them, libcpp's otherwise, never a library's ==="
@@ -108,7 +108,7 @@ foreach ($prog in @("alloc", "newhandler", "replacenew", "replacepart", "replace
             if (Test-Path $map) { Remove-Item $map }
             $r = LinkRun $L "$o\$nm-$($L.Short).exe" (@("$o\${nm}6.obj", "$o\iostreamL${lvl}6.obj", "$o\cppparse_rt.obj") + $ms) @("/MAP:$map")
             if (-not $r.Linked) { Verdict $L "$prog.cpp (-O$lvl) links" $false "no exe: $($r.Message)"; continue }
-            Verdict $L "$prog.cpp (-O$lvl) prints what cl's build prints" ($r.Code -eq 0 -and $r.Text -eq $want) "exit code $($r.Code), $(@($r.Text -split "`n" | Where-Object { $_.Trim() }).Count) lines"
+            Verdict $L "$prog.cpp (-O$lvl) prints what cl's build prints" ($r.Code -eq 0 -and $r.Text -ceq $want) "exit code $($r.Code), $(@($r.Text -split "`n" | Where-Object { $_.Trim() }).Count) lines"
             $lib = @(FromLibraries $map)
             Verdict $L "$prog.cpp (-O$lvl): no allocation function from a library, by the map" ((Test-Path $map) -and $lib.Count -eq 0) $(if (Test-Path $map) { $lib -join ", " } else { "no map" })
         }

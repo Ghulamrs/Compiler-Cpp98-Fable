@@ -1,0 +1,41 @@
+# known.txt - seeds of the random differential run (scripts\random.ps1) that fail through an open row of
+# docs\next-targets.md. One line each:
+#     <generator> <seed> <row> <DIFF|COMPILE|GUARD|LINK> <levels: all, or -O1,-O2,-O3> [<model: sjlj>] [f=<functions: 3,7>]
+# and what differs in comment lines above it. Such a seed is part of the fixed set. A failure of the kind and at
+# the levels its line names (in the model it names, and in no other function than those it names) is printed as
+# known and fails nothing; any other failure of the seed fails as it would without the line. A seed that fails in
+# two ways has two lines. When the seed passes, random.ps1 says so, and the line is taken out with the row's fix.
+# A new failure is classified first (README, "The random run"): only a fault the release before had gets a line.
+#
+# Screening for undefined behaviour (review M4; 2026-12-22 and 23, release 6.1.60). The fixed set (gen 1 to 60; rnd,
+# rndi, rndp, rnda, rndt, rndm, rndg 1 to 4: 88 programs) was built by clang 22.1.3 (Visual Studio's;
+# x86_64-pc-windows-msvc) with -O1 -fsanitize=undefined -fno-sanitize-recover=all and run. The first screening
+# reported 11 programs, of three forms, all mended in the generators: a u16 multiplied in place (gen.py: 65535 *
+# 65535 as int), a negative value shifted left (rnda.py, rndt.py: undefined from C++11 on, not in C++98), a sum of
+# two values of which one may be 0x7fffffff (rndg.py). The release's review found three more by reading, which no
+# screened seed had met: a sum that is not masked (rndi.py: 13 of its seeds 1 to 399 overflowed), a plain += and ++
+# on values that may be large (rnda.py, rndt.py), a subtraction at INT_MIN (rnd.py). After all six mends: the fixed
+# set 88 of 88 clean, and beyond it gen 61 to 180, the others 5 to 40 and rndi 90 to 300 (583 programs) all clean;
+# clang's programs print what cl /Od's print in all 671.
+# The sanitiser does not see what the generators use on purpose (a union's other member, an int through another
+# integer type's lvalue): those are named in each generator's head.
+#
+# A line "<generator> <seed> cl-Od": cl /Od stands alone there against cl /O2 and cppparse at every level ("ORACLE");
+# it is known while that stays so.
+#
+# Row G321 (docs\next-targets.md), a fault of cl 19.44.35230, not of cppparse: in a catch handler cl does not
+# truncate a value to 32 bits before it widens it again, (u64)(u32)(a 64-bit value). clang 22.1.3 (clean under
+# -fsanitize=undefined,float-cast-overflow) and cppparse at -O0 to -O3 print one value in each of these programs.
+# gen 13494580107, function f4: cl /Od alone, where the value is shifted (div rcx, then shl rax, cl, no mov eax, eax).
+#     Found by the first whole run, before release 6.1.60.
+# gen 6345054072, function f0, and gen 6345054099, function f8: cl /Od alone; the same form in the handler.
+#     Found by the first gate of release 6.1.60 (the new set was then numbered from the tree, 60d15e).
+# gen 1648276098, function f2 (it writes a global, so the lines of f3 to f9 differ too): cl /Od alone; the same form
+#     in the handler. Found by the run before release 6.1.60's second gate (new set of commit 192694).
+# gen 6345054081, function f6: cl /Od, /O1 and /O2 alike, where the value is multiplied, so the line is a DIFF at
+#     every level and not an ORACLE. Found by the same gate.
+gen 13494580107 cl-Od
+gen 6345054072 cl-Od
+gen 6345054099 cl-Od
+gen 1648276098 cl-Od
+gen 6345054081 G321 DIFF all f=6

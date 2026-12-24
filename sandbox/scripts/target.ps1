@@ -106,8 +106,8 @@ foreach ($lvl in @(0, 2)) {
         $a = $ml[$f]; $c = $own[$f]
         if ($a.Count -ne $c.Count) { $bad += "$f has $($a.Count) instructions from ml64, $($c.Count) in --obj's" }
         for ($k = 0; $k -lt [Math]::Min($a.Count, $c.Count); $k++) {
-            if ($a[$k].Text -ne $c[$k].Text) { $bad += "$f [$k]: ml64 '$($a[$k].Text)', own '$($c[$k].Text)'" }
-            if ($a[$k].Relocs -ne $c[$k].Relocs) { $bad += "$f [$k] '$($a[$k].Text)' relocation: ml64 '$($a[$k].Relocs)', own '$($c[$k].Relocs)'" }
+            if ($a[$k].Text -cne $c[$k].Text) { $bad += "$f [$k]: ml64 '$($a[$k].Text)', own '$($c[$k].Text)'" }
+            if ($a[$k].Relocs -cne $c[$k].Relocs) { $bad += "$f [$k] '$($a[$k].Text)' relocation: ml64 '$($a[$k].Relocs)', own '$($c[$k].Relocs)'" }
             # the new forms (a gs: operand, the load of _tls_index, the section-relative immediate): byte for byte
             if ($a[$k].Text -match 'gs:\[|\[_tls_index\]' -or $a[$k].Relocs -match 'type B ') {
                 $newForms++; $newBytes += @($a[$k].Bytes -split " ").Count
@@ -149,11 +149,11 @@ else {
             if ($a.Class -ne $c.Class) { $bad += "$n storage class cl $($a.Class), cppparse $($c.Class)" }
             $len = [Math]::Min($a.Length, $c.Length)
             $x = Hex $view.cl.Section.Bytes $a.Start $len; $y = Hex $view.own.Section.Bytes $c.Start $len
-            if ($x -ne $y) { $bad += "$n initial bytes cl [$x] cppparse [$y]" }
+            if ($x -cne $y) { $bad += "$n initial bytes cl [$x] cppparse [$y]" }
         }
         foreach ($n in $view.own.Entries.Keys) { if (-not $view.cl.Entries.ContainsKey($n)) { $bad += "$n is in cppparse's .tls`$ only" } }
         $ra = ($view.cl.Relocs.Keys | Sort-Object | ForEach-Object { "$_ $($view.cl.Relocs[$_])" }) -join "; "; $rb = ($view.own.Relocs.Keys | Sort-Object | ForEach-Object { "$_ $($view.own.Relocs[$_])" }) -join "; "
-        if ($ra -ne $rb) { $bad += "relocations cl [$ra] cppparse [$rb]" }
+        if ($ra -cne $rb) { $bad += "relocations cl [$ra] cppparse [$rb]" }
         if (-not ($view.own.Undefined -contains "_tls_index")) { $bad += "cppparse's object does not name _tls_index" }
         foreach ($n in @("_tls_index", "_tls_used")) { if (@($mine.Symbols | Where-Object { $_.Name -eq $n -and $_.Section -gt 0 }).Count) { $bad += "cppparse's object defines $n" } }
         if ($bad.Count -eq 0) { Ok ("-O${lvl}: .tls`$ holds cl's {0} symbols ({1}) with their storage classes and initial bytes, and cl's relocation ({2}); _tls_index undefined" -f $view.cl.Entries.Count, (($view.cl.Entries.Keys | Sort-Object) -join ", "), $ra) }
@@ -196,7 +196,7 @@ else {
         foreach ($r in (Link-Three @("$o\${nm}6.obj") $nm)) {
             if (-not $r.Linked) { Fail "-O${lvl}, $($names[$r.How]): no exe ($($r.Message))"; continue }
             $got, $code = Run-Exe $r.Exe
-            if ($code -eq 0 -and $got -eq $want) { Ok "-O${lvl}, $($names[$r.How]): prints what cl's build prints ($(@($got -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
+            if ($code -eq 0 -and $got -ceq $want) { Ok "-O${lvl}, $($names[$r.How]): prints what cl's build prints ($(@($got -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
             else { Fail "-O${lvl}, $($names[$r.How]): exit $code"; Write-Host $got }
         }
     }
@@ -220,7 +220,7 @@ else {
             & $link2 @($pair[1], $pair[2]) $shareExe $g
             if (-not (Test-Path $shareExe)) { Fail "$($pair[0]), $(if ($g) { "GRIDE's link" } else { "Microsoft's link" }): no exe"; continue }
             $got, $code = Run-Exe $shareExe
-            if ($code -eq 0 -and $got -eq $want) { Ok "$($pair[0]), $(if ($g) { "GRIDE's link" } else { "Microsoft's link" }): what cl's objects print" }
+            if ($code -eq 0 -and $got -ceq $want) { Ok "$($pair[0]), $(if ($g) { "GRIDE's link" } else { "Microsoft's link" }): what cl's objects print" }
             else { Fail "$($pair[0]), $(if ($g) { "GRIDE's link" } else { "Microsoft's link" }): exit $code"; Write-Host $got }
         }
     }
@@ -257,7 +257,7 @@ if ($LASTEXITCODE -ne 0) { Fail "--compile6 of layout.cpp"; Write-Host $msg }
 elseif (@(Link-Three @("$o\layout6.obj") "layout")[0].Linked) {
     $got, $code = Run-Exe "$o\layout-ms.exe"
     $lines = @($want -split "`r?`n" | Where-Object { $_.Trim() }).Count
-    if ($wantCode -eq 0 -and $got -eq $want -and $lines -ge 20) { Ok "$lines sizes and offsets through cppparse with platform\ equal cl's with the SDK (sizeof(CONTEXT) $(if ($want -match 'sizeof\(CONTEXT\)\s+(\d+)') { $Matches[1] }))" }
+    if ($wantCode -eq 0 -and $got -ceq $want -and $lines -ge 20) { Ok "$lines sizes and offsets through cppparse with platform\ equal cl's with the SDK (sizeof(CONTEXT) $(if ($want -match 'sizeof\(CONTEXT\)\s+(\d+)') { $Matches[1] }))" }
     else { Fail "layout differs"; Write-Host "cl:`n$want`ncppparse:`n$got" }
 } else { Fail "layout.cpp did not link" }
 
@@ -276,7 +276,7 @@ foreach ($prog in @("atomics", "retaddr")) {
             if ($r.How -eq "gride") { continue }
             if ($r.How -eq "grt" -and $prog -eq "retaddr") { if ($lvl -eq 0) { Write-Host "  (retaddr.cpp is not run on GRIDE's runtime: its kernel32.lib lacks RtlCaptureContext, request G2; stage 4)" }; continue }
             $got, $code = Run-Exe $r.Exe
-            if ($r.Linked -and $code -eq $wantCode -and $got -eq $want -and $calls -eq 0) { Ok "$prog.cpp -O${lvl}, $($names[$r.How]): prints what cl's build prints, no call of an intrinsic ($(($got -split "`r?`n" | Select-Object -First 1)))" }
+            if ($r.Linked -and $code -eq $wantCode -and $got -ceq $want -and $calls -eq 0) { Ok "$prog.cpp -O${lvl}, $($names[$r.How]): prints what cl's build prints, no call of an intrinsic ($(($got -split "`r?`n" | Select-Object -First 1)))" }
             else { Fail "$prog.cpp -O${lvl}, $($names[$r.How]): linked $($r.Linked), exit $code, $calls call(s) of an intrinsic"; Write-Host $got }
         }
         if ($prog -eq "atomics") {
@@ -341,7 +341,7 @@ if ($rtObj[2]) {
         $own = [regex]::Matches($got, "the runtime's cppparse_no_handler").Count
         $fh3 = $got -match "__CxxFrameHandler3: a library's"
         $want2 = if ($how.EndsWith("grt")) { 3 } else { 0 }
-        if ($code -eq 0 -and $fh3 -and $own -eq $want2) { Ok "$how (linker/runtime): __CxxFrameHandler3 a library's, the other three $(if ($want2) { "the runtime's default" } else { "the library's" })" }
+        if ($code -eq 0 -and $fh3 -and $own -ceq $want2) { Ok "$how (linker/runtime): __CxxFrameHandler3 a library's, the other three $(if ($want2) { "the runtime's default" } else { "the library's" })" }
         else { Fail "$how (linker/runtime): exit $code"; Write-Host $got }
     }
 }
@@ -361,7 +361,7 @@ foreach ($m in @("table", "sjlj", "cl")) {
             $null = Link-Program @("$o\${nm}6.obj", $rt[1]) $exe2
             $runs++
             $got, $code = Run-Exe $exe2
-            if ((Test-Path $exe2) -and $code -eq 0 -and $got -eq $want) { $same++ } else { Fail "--eh=$m -O$lvl with $($rt[0]) object of the runtime: exit $code"; Write-Host $got }
+            if ((Test-Path $exe2) -and $code -eq 0 -and $got -ceq $want) { $same++ } else { Fail "--eh=$m -O$lvl with $($rt[0]) object of the runtime: exit $code"; Write-Host $got }
         }
     }
 }

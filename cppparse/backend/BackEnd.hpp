@@ -19,18 +19,25 @@ struct BackEndOptions {
     int  optLevel;
     int  threads;
     bool x86;
-    BackEndOptions() : optLevel(0), threads(1), x86(true) {}
+    bool irText;    // the IR dumps (before, SSA form, after) for BackEndResult::irText; they are text only
+    bool vmText;    // the VM64 lowering, which is BackEndResult::asmText and its two counts and nothing else
+    BackEndOptions() : optLevel(0), threads(1), x86(true), irText(true), vmText(true) {}
 };
 
 struct BackEndResult {
-    std::string irText;         // before/SSA/after dumps of every function
+    std::string irText;         // before/SSA/after dumps of every function (empty without BackEndOptions::irText)
     std::string log;            // optimisation log lines
-    std::string asmText;        // VM64 listing
+    std::string asmText;        // VM64 listing (empty without BackEndOptions::vmText, and asmInstructions and spills 0)
     std::string x86Text;        // MASM, when x86 was requested
     std::map<std::string, std::string> symbolNames;   // x86 symbol -> readable name, for the map file
     int  irBefore, irAfter, asmInstructions, spills;
     long tLocal, tInter, tSsa, tLower;
-    BackEndResult() : irBefore(0), irAfter(0), asmInstructions(0), spills(0), tLocal(0), tInter(0), tSsa(0), tLower(0) {}
+    // --times, by millisecondsPrecise: the three optimiser phases (the SSA phase with the dump of the SSA form where
+    // the IR is listed), code generation (x86-64 alone), and the listings' share of the back end: the IR's other
+    // dumps, the VM64 lowering, the texts put together
+    double msLocal, msInter, msSsa, msCode, msListings;
+    BackEndResult() : irBefore(0), irAfter(0), asmInstructions(0), spills(0), tLocal(0), tInter(0), tSsa(0), tLower(0),
+                      msLocal(0), msInter(0), msSsa(0), msCode(0), msListings(0) {}
 };
 
 // x86 may be 0 when no x86-64 output is wanted; its vtables, globals and names must be registered before

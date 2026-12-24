@@ -1,4 +1,4 @@
-# build-cppparse.ps1 - compile cppparse with MSVC (Visual Studio 2026) and run its tests.
+# build-cppparse.ps1 - compile cppparse with MSVC (Visual Studio, as vswhere finds it) and run its tests.
 #
 # Usage (from any directory):
 #   powershell -ExecutionPolicy Bypass -File "cpp\sandbox\build-cppparse.ps1"
@@ -46,7 +46,15 @@ if ($Exe -ne "") {
     else { throw "compiler not found: $Exe" }
 }
 
-$VsRoot  = "D:\Microsoft Visual Studio 2026"
+# Visual Studio: the newest instance with the C++ x64 tools that vswhere (the installer's) finds; the old fixed folder
+# only when there is no vswhere (2026-12-18: Visual Studio 2026 18.12 removed, 18.13 installed in another folder)
+# $VsVersion: the Visual Studio versions the reference may come from, as vswhere's -version range (the pin)
+$VsVersion = "[18.0,19.0)"
+$VsRoot  = ""
+$VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $VsWhere) { $VsRoot = "$(& $VsWhere -latest -products * -version $VsVersion -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)".Trim() }
+elseif (Test-Path "D:\Microsoft Visual Studio 2026\VC\Tools\MSVC") { $VsRoot = "D:\Microsoft Visual Studio 2026" }
+if ($VsRoot -eq "" -or -not (Test-Path "$VsRoot\VC\Tools\MSVC")) { throw "no Visual Studio $VsVersion with the C++ x64 tools (vswhere finds none)" }
 # (the reference toolset: scripts\toolset.ps1 tells why it is not the newest folder)
 $MsvcVer = ""
 $MsvcDefault = "$VsRoot\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
@@ -54,9 +62,22 @@ if (Test-Path $MsvcDefault) { $MsvcVer = "$(Get-Content $MsvcDefault -TotalCount
 if ($MsvcVer -eq "" -or -not (Test-Path "$VsRoot\VC\Tools\MSVC\$MsvcVer\bin\Hostx64\x64\cl.exe")) {
     $MsvcVer = (Get-ChildItem "$VsRoot\VC\Tools\MSVC" | Where-Object { Test-Path "$($_.FullName)\bin\Hostx64\x64\cl.exe" } | Sort-Object Name | Select-Object -Last 1).Name
 }
+# $MsvcPin: a toolset folder named explicitly (the pin), taken over Visual Studio's default when it is not "": the
+# reference compiler is cl 19.44.35230 (v143, toolset 14.44.35207) from release 6.1.53 on, the user's choice of
+# 2026-12-18; Visual Studio 18.13's default is 14.52.37025 (cl 19.52.37032)
+$MsvcPin = "14.44.35207"
+if ($MsvcPin -ne "") {
+    if (-not (Test-Path "$VsRoot\VC\Tools\MSVC\$MsvcPin\bin\Hostx64\x64\cl.exe")) { throw "the pinned toolset $MsvcPin is not in $VsRoot" }
+    $MsvcVer = $MsvcPin
+}
 $Msvc    = "$VsRoot\VC\Tools\MSVC\$MsvcVer"
 $SdkRoot = "C:\Program Files (x86)\Windows Kits\10"
-$SdkVer  = (Get-ChildItem "$SdkRoot\Include" | Sort-Object Name | Select-Object -Last 1).Name
+# $SdkPin: a Windows SDK version named explicitly (the pin); "" takes the newest with the UCRT. 10.0.26100.0, the
+# reference SDK before 6.1.53 (10.0.28000.0 is installed too, unused)
+$SdkPin  = "10.0.26100.0"
+$SdkVer  = $SdkPin
+if ($SdkVer -eq "") { $SdkVer = (Get-ChildItem "$SdkRoot\Include" -ErrorAction SilentlyContinue | Where-Object { Test-Path "$($_.FullName)\ucrt" } | Sort-Object Name | Select-Object -Last 1).Name }
+if (-not $SdkVer -or -not (Test-Path "$SdkRoot\Include\$SdkVer\ucrt")) { throw "no Windows SDK $SdkPin with the UCRT under $SdkRoot\Include" }
 
 $env:PATH    = "$Msvc\bin\Hostx64\x64;$env:PATH"
 $env:INCLUDE = "$Msvc\include;$SdkRoot\Include\$SdkVer\ucrt;$SdkRoot\Include\$SdkVer\um;$SdkRoot\Include\$SdkVer\shared"
@@ -134,7 +155,7 @@ try {
             if ($s.Flags -ne $want) { $problems += "$($s.Name): flags '$($s.Flags)', expected '$want'"; break }
         }
         # the by-name list at the end: the same symbols, addresses and sizes, in ascending name order
-        $diff = @(Compare-Object @($syms | ForEach-Object Key | Sort-Object) @($byName | ForEach-Object Key | Sort-Object))
+        $diff = @(Compare-Object -CaseSensitive @($syms | ForEach-Object Key | Sort-Object) @($byName | ForEach-Object Key | Sort-Object))
         if ($diff.Count) { $problems += "Symbols by Name differs from the address lists: " + ($diff | Select-Object -First 3 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join '; ' }
         for ($i = 1; $i -lt $byName.Count; $i++) { if ([string]::CompareOrdinal($byName[$i - 1].Sort, $byName[$i].Sort) -gt 0) { $problems += "Symbols by Name not in order at '$($byName[$i].Sort)'"; break } }
         foreach ($g in ($syms | Group-Object Sec)) {
@@ -430,7 +451,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
     foreach ($suffix in @("-ir.txt", "-asm.txt", ".asm", "-health.txt", "-ast.txt")) {
         $a = (Get-Content "out\par\j1$suffix" -Raw) -replace 'j1([-.])', 'X$1' -replace '\d+ thread', 'T thread'
         $b = (Get-Content "out\par\j12$suffix" -Raw) -replace 'j12([-.])', 'X$1' -replace '\d+ thread', 'T thread'
-        if ($a -eq $b) { Write-Host "  ok   $suffix identical with -j 1 and -j 12" } else { Write-Host "  FAIL $suffix differs between -j 1 and -j 12"; $failed++ }
+        if ($a -ceq $b) { Write-Host "  ok   $suffix identical with -j 1 and -j 12" } else { Write-Host "  FAIL $suffix differs between -j 1 and -j 12"; $failed++ }
     }
     $log = Get-Content "out\par\j12-opt.log" -Raw
     if ($log -match 'phase times \(ms, 12 thread') { Write-Host "  ok   phase times logged" } else { Write-Host "  FAIL phase times missing from the log"; $failed++ }
@@ -478,15 +499,15 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $b = & $disasm "out\x64\own3.obj"
         $a = $a | Where-Object { $_ -ne 'int 3' }; $b = $b | Where-Object { $_ -ne 'int 3' }
         $same = 0; $diff = 0
-        for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count); $i++) { if ($i -lt $a.Count -and $i -lt $b.Count -and $a[$i] -eq $b[$i]) { $same++ } else { $diff++ } }
+        for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count); $i++) { if ($i -lt $a.Count -and $i -lt $b.Count -and $a[$i] -ceq $b[$i]) { $same++ } else { $diff++ } }
         if ($diff -eq 0 -and $same -gt 100) { Write-Host "  ok   dumpbin disassembly of own3.obj matches ml64's opt3.obj ($same instructions)" }
-        else { Write-Host "  FAIL disassembly differs: $same same, $diff different (first differences follow)"; $shown = 0; for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count) -and $shown -lt 8; $i++) { if ($i -ge $a.Count -or $i -ge $b.Count -or $a[$i] -ne $b[$i]) { Write-Host "    [$i] ml64: $($a[$i])   own: $($b[$i])"; $shown++ } }; $failed++ }
+        else { Write-Host "  FAIL disassembly differs: $same same, $diff different (first differences follow)"; $shown = 0; for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count) -and $shown -lt 8; $i++) { if ($i -ge $a.Count -or $i -ge $b.Count -or $a[$i] -cne $b[$i]) { Write-Host "    [$i] ml64: $($a[$i])   own: $($b[$i])"; $shown++ } }; $failed++ }
     }
     # the unwind tables (.pdata / .xdata) must agree with the ones ml64 builds from the same prologue directives
     . "$PSScriptRoot\scripts\unwind.ps1"
     foreach ($lvl in @(0, 3)) {
         $ua = Get-UnwindTable "out\x64\opt$lvl.obj"; $ub = Get-UnwindTable "out\x64\own$lvl.obj"
-        $bad = @($ua.Keys | Where-Object { $ua[$_] -ne $ub[$_] }) + @($ub.Keys | Where-Object { -not $ua.ContainsKey($_) })
+        $bad = @($ua.Keys | Where-Object { $ua[$_] -cne $ub[$_] }) + @($ub.Keys | Where-Object { -not $ua.ContainsKey($_) })
         # (at least 8 functions with a frame: the comparison saw something; -O3 has 10 since B6 left the float temporaries' functions frameless)
         if ($ua.Count -ge 8 -and $bad.Count -eq 0) { Write-Host "  ok   unwind info of own$lvl.obj matches ml64's for all $($ua.Count) functions with a frame" }
         else { Write-Host "  FAIL unwind info differs from ml64's (ml64 $($ua.Count), own $($ub.Count) entries):"; $bad | Select-Object -First 4 | ForEach-Object { Write-Host "    $_`n      ml64: $($ua[$_])`n      own:  $($ub[$_])" }; $failed++ }
@@ -510,9 +531,9 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
     else {
         Write-Host "  ok   msvc.obj written with decorated names"
         # every function cl defined must exist, spelled identically, in cppparse's object
-        $clSyms = & $dumpbin /nologo /symbols "out\x64\opt_cl.obj" | Select-String 'SECT.*\| \?' | ForEach-Object { ($_.Line -replace '^.*\| ', '') -replace ' \(.*$', '' } | Where-Object { $_ -notmatch '^\?catch\$|^\?\?_R|^\?\?_7type_info' } | Sort-Object -Unique
-        $ourSyms = & $dumpbin /nologo /symbols "out\x64\msvc.obj" | Select-String '\| \?' | ForEach-Object { ($_.Line -replace '^.*\| ', '') -replace ' \(.*$', '' } | Sort-Object -Unique
-        $missing = @($clSyms | Where-Object { $ourSyms -notcontains $_ })
+        $clSyms = & $dumpbin /nologo /symbols "out\x64\opt_cl.obj" | Select-String 'SECT.*\| \?' | ForEach-Object { ($_.Line -replace '^.*\| ', '') -replace ' \(.*$', '' } | Where-Object { $_ -notmatch '^\?catch\$|^\?\?_R|^\?\?_7type_info' } | Sort-Object -Unique -CaseSensitive
+        $ourSyms = & $dumpbin /nologo /symbols "out\x64\msvc.obj" | Select-String '\| \?' | ForEach-Object { ($_.Line -replace '^.*\| ', '') -replace ' \(.*$', '' } | Sort-Object -Unique -CaseSensitive
+        $missing = @($clSyms | Where-Object { $ourSyms -cnotcontains $_ })
         if ($missing.Count -eq 0) { Write-Host "  ok   all $($clSyms.Count) function names cl produced are spelled identically by cppparse" }
         else { Write-Host "  FAIL $($missing.Count) of $($clSyms.Count) decorated names differ:"; $missing | ForEach-Object { Write-Host "    cl: $_" }; $ourSyms | Select-Object -First 40 | ForEach-Object { Write-Host "    ours: $_" }; $failed++ }
         $clOut = Build-Program @("/EHsc", "/W3", "/Foout\x64\", "..\examples\sample-opt-driver\driver-native.cpp") @("out\x64\driver-native.obj", "out\x64\msvc.obj", "out\x64\cppparse_rt.obj") "out\x64\nativedriver.exe" | Out-String
@@ -541,12 +562,12 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
     $norm = { param($s) ($s -split "`r?`n") | ForEach-Object { $_ -replace '\s', '' } | Where-Object { $_ -ne '' -and $_ -notmatch '^#pragma' } }
     $a = @(& $norm $clPp); $b = @(& $norm $ourPp)
     $same = 0; $diff = 0
-    for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count); $i++) { if ($i -lt $a.Count -and $i -lt $b.Count -and $a[$i] -eq $b[$i]) { $same++ } else { $diff++ } }
+    for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count); $i++) { if ($i -lt $a.Count -and $i -lt $b.Count -and $a[$i] -ceq $b[$i]) { $same++ } else { $diff++ } }
     if ($rc -eq 0 -and $diff -eq 0 -and $same -gt 20) { Write-Host "  ok   cppparse -E matches cl /EP on sample-pp ($same lines)" }
     else {
         Write-Host "  FAIL preprocessor output differs from cl /EP (exit $rc, $same same, $diff different):"
         $shown = 0
-        for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count) -and $shown -lt 10; $i++) { if ($i -ge $a.Count -or $i -ge $b.Count -or $a[$i] -ne $b[$i]) { Write-Host "    [$i] cl: $($a[$i])"; Write-Host "    [$i] us: $($b[$i])"; $shown++ } }
+        for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count) -and $shown -lt 10; $i++) { if ($i -ge $a.Count -or $i -ge $b.Count -or $a[$i] -cne $b[$i]) { Write-Host "    [$i] cl: $($a[$i])"; Write-Host "    [$i] us: $($b[$i])"; $shown++ } }
         Get-Content "$Sandbox\out\par\pp-diag.txt" | Select-Object -First 10 | ForEach-Object { Write-Host "    diag: $_" }
         $failed++
     }
@@ -562,12 +583,12 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
     $rc = $p.ExitCode
     $a = @(& $norm $clPp); $b = @(& $norm (Get-Content "$Sandbox\out\par\alttok-out.txt" -Raw))
     $same = 0; $diff = 0
-    for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count); $i++) { if ($i -lt $a.Count -and $i -lt $b.Count -and $a[$i] -eq $b[$i]) { $same++ } else { $diff++ } }
+    for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count); $i++) { if ($i -lt $a.Count -and $i -lt $b.Count -and $a[$i] -ceq $b[$i]) { $same++ } else { $diff++ } }
     if ($rc -eq 0 -and $diff -eq 0 -and $same -gt 10 -and ($b -join "`n") -match 'x<:1:>' -and ($b -join "`n") -match 'intarr\[2\]=\{2,3\}') { Write-Host "  ok   cppparse -E matches cl /EP on sample-front\alttok.cpp ($same lines): alternative tokens and digraphs keep their spelling, trigraphs are replaced" }
     else {
         Write-Host "  FAIL -E of sample-front\alttok.cpp differs from cl /EP (exit $rc, $same same, $diff different):"
         $shown = 0
-        for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count) -and $shown -lt 10; $i++) { if ($i -ge $a.Count -or $i -ge $b.Count -or $a[$i] -ne $b[$i]) { Write-Host "    [$i] cl: $($a[$i])"; Write-Host "    [$i] us: $($b[$i])"; $shown++ } }
+        for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count) -and $shown -lt 10; $i++) { if ($i -ge $a.Count -or $i -ge $b.Count -or $a[$i] -cne $b[$i]) { Write-Host "    [$i] cl: $($a[$i])"; Write-Host "    [$i] us: $($b[$i])"; $shown++ } }
         $failed++
     }
     # #error and a missing include are reported
@@ -637,6 +658,76 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         if ($p.Count -eq 0) { Write-Host "  ok   v6o${lvl}6.map: functions 16-aligned, sizes consistent, addresses match dumpbin /symbols" }
         else { Write-Host "  FAIL v6o${lvl}6.map:"; $p | Select-Object -First 8 | ForEach-Object { Write-Host "    $_" }; $failed++ }
     }
+    # the listings (--listing=<kinds>, CPPPARSE_LIST) and --times, release 6.1.61. Without the option a unit writes
+    # every listing, as before the option was there; --listing=none writes the object alone and removes the listings
+    # an earlier run left; the object is the same bytes whatever is listed, with -g too; the environment variable does
+    # what the option does, and the option goes before it; a listing asked for alone is the default's, byte for byte
+    $lst = "out\x64\lst"
+    Remove-Item $lst -Recurse -Force -ErrorAction SilentlyContinue
+    # (a run with -g from the environment, CPPPARSE_G, would add its listing to every case: these are run without)
+    $gBefore = $env:CPPPARSE_G; Remove-Item env:CPPPARSE_G -ErrorAction SilentlyContinue
+    function Compile-Listed([string]$dir, [string[]]$more) {
+        New-Item -ItemType Directory -Force "$lst\$dir" | Out-Null
+        $eap = $ErrorActionPreference; $ErrorActionPreference = "SilentlyContinue"
+        $o = & $exe --compile6 -O2 --obj --msvc-mangling @more -o "$lst\$dir" -n l "..\examples\sample-opt\opt.cpp" 2>&1 | Out-String
+        $script:listedRc = $LASTEXITCODE; $ErrorActionPreference = $eap
+        return $o
+    }
+    function Listed([string]$dir) { $names = [string[]]@(Get-ChildItem "$lst\$dir" -File | ForEach-Object { $_.Name }); [Array]::Sort($names, [StringComparer]::Ordinal); return ($names -join ' ') }
+    function Same-Listed([string]$a, [string]$b, [string]$file) { return (Test-Path "$lst\$a\$file") -and (Test-Path "$lst\$b\$file") -and ((Get-FileHash "$lst\$a\$file").Hash -eq (Get-FileHash "$lst\$b\$file").Hash) }
+    $lAll = Compile-Listed "all" @()
+    $every = "l-asm6.txt l-ast6.txt l-ir6.txt l-opt6.log l-sym6.txt l6.asm l6.map l6.obj"
+    if ($listedRc -eq 0 -and (Listed "all") -ceq $every -and $lAll -match 'compile6: \d+ function\(s\), IR \d+ -> \d+ instructions, assembly \d+, spills \d+') { Write-Host "  ok   --compile6 without --listing writes the object and its seven listings, as before" }
+    else { Write-Host "  FAIL --compile6 without --listing (exit $listedRc) wrote: $(Listed 'all')"; $failed++ }
+    Copy-Item "$lst\all" "$lst\none" -Recurse   # what an earlier run left
+    Remove-Item "$lst\none\l6.obj"               # (but for the object: only one written now can be the same)
+    $lNone = Compile-Listed "none" @("--listing=none", "--times")
+    if ($listedRc -eq 0 -and (Listed "none") -ceq "l6.obj" -and (Same-Listed "all" "none" "l6.obj") -and $lNone -match '(?m)compile6: \d+ function\(s\), IR \d+ -> \d+ instructions\r?$') { Write-Host "  ok   --listing=none writes the object alone, the same bytes, and removes the listings an earlier run left" }
+    else { Write-Host "  FAIL --listing=none (exit $listedRc) left: $(Listed 'none'); the object the same: $(Same-Listed 'all' 'none' 'l6.obj')"; $failed++ }
+    if ($lNone -match 'times \(ms\): preprocess \d+, parse \d+, sema \d+, IR \d+, local \d+, inlining \d+, SSA \d+, code \d+, object \d+, listings and the rest \d+, total \d+') { Write-Host "  ok   --times prints the unit's phases" }
+    else { Write-Host "  FAIL --times: no line of the unit's phases in: $lNone"; $failed++ }
+    $null = Compile-Listed "some" @("--listing=asm,ir")
+    if ($listedRc -eq 0 -and (Listed "some") -ceq "l-ir6.txt l6.asm l6.obj" -and (Same-Listed "all" "some" "l6.obj") -and (Same-Listed "all" "some" "l6.asm") -and (Same-Listed "all" "some" "l-ir6.txt")) { Write-Host "  ok   --listing=asm,ir writes these two, each the default's bytes" }
+    else { Write-Host "  FAIL --listing=asm,ir (exit $listedRc) wrote: $(Listed 'some')"; $failed++ }
+    $null = Compile-Listed "g" @("-g")
+    $null = Compile-Listed "gnone" @("-g", "--listing=none")
+    $null = Compile-Listed "gcv" @("-g", "--listing=cv,vm")
+    if ((Listed "g") -ceq "l-asm6.txt l-ast6.txt l-cv6.txt l-ir6.txt l-opt6.log l-sym6.txt l6.asm l6.map l6.obj" -and (Listed "gnone") -ceq "l6.obj" -and (Same-Listed "g" "gnone" "l6.obj") -and (Listed "gcv") -ceq "l-asm6.txt l-cv6.txt l6.obj" -and (Same-Listed "g" "gcv" "l6.obj") -and (Same-Listed "g" "gcv" "l-cv6.txt") -and (Same-Listed "g" "gcv" "l-asm6.txt")) { Write-Host "  ok   with -g: eight listings without the option, the object alone and the same bytes with --listing=none, cv and vm when asked" }
+    else { Write-Host "  FAIL the listings with -g: '$(Listed 'g')', '$(Listed 'gnone')', '$(Listed 'gcv')'"; $failed++ }
+    $env:CPPPARSE_LIST = "asm,map"
+    $null = Compile-Listed "env" @()
+    $null = Compile-Listed "envopt" @("--listing=opt")
+    Remove-Item env:CPPPARSE_LIST
+    # (a map carries the time of its run in one line, "Timestamp is ...": two runs' maps are compared without it)
+    function Map-Listed([string]$dir) { return (@(Get-Content "$lst\$dir\l6.map" | Where-Object { $_ -notmatch '^ Timestamp is ' }) -join "`n") }
+    if ((Listed "env") -ceq "l6.asm l6.map l6.obj" -and (Same-Listed "all" "env" "l6.obj") -and (Same-Listed "all" "env" "l6.asm") -and (Map-Listed "env").Length -gt 500 -and (Map-Listed "all") -ceq (Map-Listed "env") -and (Listed "envopt") -ceq "l-opt6.log l6.obj" -and (Same-Listed "all" "envopt" "l-opt6.log")) { Write-Host "  ok   CPPPARSE_LIST=asm,map sets the listings of a run; --listing goes before it" }
+    else { Write-Host "  FAIL CPPPARSE_LIST: '$(Listed 'env')', with --listing=opt '$(Listed 'envopt')'"; $failed++ }
+    # (the driver's own errors go to stderr: the two streams through files, as the driver's cases below read them)
+    function Run-Listed([string[]]$arguments) {
+        $p = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$Sandbox\$lst\run-out.txt" -RedirectStandardError "$Sandbox\$lst\run-err.txt"
+        $script:listedRc = $p.ExitCode
+        $text = "" + (Get-Content "$Sandbox\$lst\run-out.txt" -Raw) + (Get-Content "$Sandbox\$lst\run-err.txt" -Raw)
+        Remove-Item "$Sandbox\$lst\run-out.txt", "$Sandbox\$lst\run-err.txt" -ErrorAction SilentlyContinue
+        return $text
+    }
+    New-Item -ItemType Directory -Force "$lst\bad" | Out-Null
+    $bad1 = Run-Listed @("--compile6", "--obj", "--listing=asm,bogus", "-o", "$lst\bad", "-n", "l", "..\examples\sample-opt\opt.cpp"); $rc1 = $listedRc
+    $bad2 = Run-Listed @("--sema6", "--times", "..\examples\sample-opt\opt.cpp"); $rc2 = $listedRc
+    $bad3 = Run-Listed @("--listing=none", "..\examples\sample-opt\opt.cpp"); $rc3 = $listedRc
+    if ($rc1 -eq 2 -and $bad1 -match "'bogus' is no listing" -and (Listed "bad") -ceq "" -and $rc2 -eq 2 -and $bad2 -match '--times needs --compile6' -and $rc3 -eq 2 -and $bad3 -match '--listing needs --compile6') { Write-Host "  ok   an unknown listing, and --listing or --times without --compile6, are refused" }
+    else { Write-Host "  FAIL refusals: exit $rc1 '$($bad1.Trim())', exit $rc2 '$($bad2.Trim())', exit $rc3 '$($bad3.Trim())'"; $failed++ }
+    # a unit that is refused: with --listing=none the listings an earlier run left go as its object does; and a
+    # CPPPARSE_LIST that names no listing is an error of --compile6 and of no other mode
+    Copy-Item "$lst\all" "$lst\refused" -Recurse
+    Set-Content -Encoding ascii "$lst\refused\bad.cpp" "int f() { return undeclared; }"
+    $null = Run-Listed @("--compile6", "--obj", "--listing=none", "-o", "$lst\refused", "-n", "l", "$lst\refused\bad.cpp"); $rc4 = $listedRc
+    $env:CPPPARSE_LIST = "bogus"
+    $bad5 = Run-Listed @("--compile6", "--obj", "-o", "$lst\bad", "-n", "l", "..\examples\sample-opt\opt.cpp"); $rc5 = $listedRc
+    $null = Run-Listed @("--sema6", "..\examples\sample-opt\opt.cpp"); $rc6 = $listedRc
+    Remove-Item env:CPPPARSE_LIST
+    if ($rc4 -eq 1 -and (Listed "refused") -ceq "bad.cpp" -and $rc5 -eq 2 -and $bad5 -match 'CPPPARSE_LIST=bogus: the listings are' -and (Listed "bad") -ceq "" -and $rc6 -eq 0) { Write-Host "  ok   a refused unit leaves no listing that was not asked for; a CPPPARSE_LIST that names none stops --compile6 alone" }
+    else { Write-Host "  FAIL a refused unit with --listing=none (exit $rc4) left '$(Listed 'refused')'; CPPPARSE_LIST=bogus: --compile6 exit $rc5 '$($bad5.Trim())', --sema6 exit $rc6"; $failed++ }
+    if ($null -ne $gBefore) { $env:CPPPARSE_G = $gBefore }
     # a map with vtables and COMDAT sections: the matrix sample through the version 6 pipeline
     $eap = $ErrorActionPreference; $ErrorActionPreference = "SilentlyContinue"
     $null = & $exe --compile6 -O2 --obj --msvc-mangling -q -I ..\include -I .. -I ..\examples\sample-matrix -o out\x64 -n mtx "..\examples\sample-matrix\matrix.cpp" 2>&1
@@ -810,9 +901,9 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
     $clOut = & $cl /nologo /c /EHsc /W3 /Od /X /I..\include "/Foout\x64\lib1_cl.obj" "..\examples\sample-lib\lib1.cpp" 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { Write-Host $clOut; throw "cl could not compile sample-lib\lib1.cpp" }
     $definedInst = 'SECT\S+\s+notype \(\)\s+External\s+\| (\?\S*(LinkInst|linkTwice)\S*)'
-    $clInst = @(& $dumpbin /nologo /symbols "out\x64\lib1_cl.obj" | Select-String $definedInst | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
-    $ourInst = @(& $dumpbin /nologo /symbols "out\x64\lib1L06.obj" | Select-String $definedInst | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
-    $missing = @($clInst | Where-Object { $ourInst -notcontains $_ })
+    $clInst = @(& $dumpbin /nologo /symbols "out\x64\lib1_cl.obj" | Select-String $definedInst | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique -CaseSensitive)
+    $ourInst = @(& $dumpbin /nologo /symbols "out\x64\lib1L06.obj" | Select-String $definedInst | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique -CaseSensitive)
+    $missing = @($clInst | Where-Object { $ourInst -cnotcontains $_ })
     if ($missing.Count -eq 0 -and $clInst.Count -ge 7) { Write-Host "  ok   lib1.cpp: the $($clInst.Count) functions its explicit instantiations define are the COMDATs cl defines for them" }
     else { Write-Host "  FAIL lib1.cpp explicit instantiations: $($missing.Count) of $($clInst.Count) functions cl defines are missing:"; $missing | ForEach-Object { Write-Host "    cl: $_" }; $failed++ }
     # the version 6 mangler against cl on library types: every decorated name cl defines or references must be
@@ -825,22 +916,22 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
     $rc = $LASTEXITCODE; $ErrorActionPreference = $eap
     if ($rc -ne 0 -or -not (Test-Path "out\x64\mangle6.obj") -or $c6 -notmatch 'sema: 0 error') { Write-Host "  FAIL --compile6 of sample-mangle:"; Write-Host $c6; $failed++ }
     else {
-        $clSyms = & $dumpbin /nologo /symbols "out\x64\mangle_cl.obj" | Select-String 'External\s+\| \?' | ForEach-Object { ($_.Line -replace '^.*\| ', '') -replace ' \(.*$', '' } | Where-Object { $_ -notmatch '^\?\?_[GER7C]|^\?\?3@YAXPEAX_K@Z$|^\?\?2@YAPEAX_KPEAX@Z$' } | Sort-Object -Unique
-        $ourSyms = & $dumpbin /nologo /symbols "out\x64\mangle6.obj" | Select-String 'External\s+\| \?' | ForEach-Object { ($_.Line -replace '^.*\| ', '') -replace ' \(.*$', '' } | Sort-Object -Unique
-        $missing = @($clSyms | Where-Object { $ourSyms -notcontains $_ })
+        $clSyms = & $dumpbin /nologo /symbols "out\x64\mangle_cl.obj" | Select-String 'External\s+\| \?' | ForEach-Object { ($_.Line -replace '^.*\| ', '') -replace ' \(.*$', '' } | Where-Object { $_ -notmatch '^\?\?_[GER7C]|^\?\?3@YAXPEAX_K@Z$|^\?\?2@YAPEAX_KPEAX@Z$' } | Sort-Object -Unique -CaseSensitive
+        $ourSyms = & $dumpbin /nologo /symbols "out\x64\mangle6.obj" | Select-String 'External\s+\| \?' | ForEach-Object { ($_.Line -replace '^.*\| ', '') -replace ' \(.*$', '' } | Sort-Object -Unique -CaseSensitive
+        $missing = @($clSyms | Where-Object { $ourSyms -cnotcontains $_ })
         if ($missing.Count -eq 0 -and $clSyms.Count -gt 100) { Write-Host "  ok   sample-mangle: all $($clSyms.Count) decorated names cl uses are spelled identically by the version 6 mangler" }
         else { Write-Host "  FAIL sample-mangle: $($missing.Count) of $($clSyms.Count) decorated names differ from cl's:"; $missing | Select-Object -First 30 | ForEach-Object { Write-Host "    cl: $_" }; $failed++ }
         # the vftables' names (B11: for the base a table was inherited through where two would be named alike): every
         # vftable cl's object defines (COMDAT externals) has its name in cppparse's
         $vtPattern = '\| (\?\?_7\S+)'
-        $clVt = @(& $dumpbin /nologo /symbols "out\x64\mangle_cl.obj" | Select-String "SECT\S+\s+notype\s+External\s+$vtPattern" | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
-        $ourVt = @(& $dumpbin /nologo /symbols "out\x64\mangle6.obj" | Select-String "SECT\S+\s+notype\s+(External|Static)\s+$vtPattern" | ForEach-Object { $_.Matches[0].Groups[2].Value } | Sort-Object -Unique)
-        $missing = @($clVt | Where-Object { $ourVt -notcontains $_ })
+        $clVt = @(& $dumpbin /nologo /symbols "out\x64\mangle_cl.obj" | Select-String "SECT\S+\s+notype\s+External\s+$vtPattern" | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique -CaseSensitive)
+        $ourVt = @(& $dumpbin /nologo /symbols "out\x64\mangle6.obj" | Select-String "SECT\S+\s+notype\s+(External|Static)\s+$vtPattern" | ForEach-Object { $_.Matches[0].Groups[2].Value } | Sort-Object -Unique -CaseSensitive)
+        $missing = @($clVt | Where-Object { $ourVt -cnotcontains $_ })
         if ($missing.Count -eq 0 -and $clVt.Count -ge 20) { Write-Host "  ok   sample-mangle: all $($clVt.Count) vftables cl defines are named alike" }
         else { Write-Host "  FAIL sample-mangle: $($missing.Count) of $($clVt.Count) vftable names differ from cl's:"; $missing | ForEach-Object { Write-Host "    cl: $_" }; $failed++ }
         # and none that cl does not: the vftables of the classes whose constructors or destructors the unit emits, not of
         # every polymorphic class it names (N3)
-        $extra = @($ourVt | Where-Object { $clVt -notcontains $_ })
+        $extra = @($ourVt | Where-Object { $clVt -cnotcontains $_ })
         if ($extra.Count -eq 0) { Write-Host "  ok   sample-mangle: cppparse defines no vftable cl does not define" }
         else { Write-Host "  FAIL sample-mangle: $($extra.Count) vftables cl does not define:"; $extra | ForEach-Object { Write-Host "    cppparse: $_" }; $failed++ }
         # and read-only, as cl keeps them (static symbols: the library's classes share names with the MSVC runtime's)
@@ -852,9 +943,9 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         # function is inline (then External, one COMDAT for every unit); cl's unwind funclets ("?dtor$0@?0??...") are not
         # variables
         $localPattern = '(External|Static)\s+\| (\?[^?@ $]+@\?[0-9A-P]+@?\?\?\S+)'
-        $clLocals = @(& $dumpbin /nologo /symbols "out\x64\mangle_cl.obj" | Select-String $localPattern | ForEach-Object { "$($_.Matches[0].Groups[1].Value) $($_.Matches[0].Groups[2].Value)" } | Sort-Object -Unique)
-        $ourLocals = @(& $dumpbin /nologo /symbols "out\x64\mangle6.obj" | Select-String $localPattern | ForEach-Object { "$($_.Matches[0].Groups[1].Value) $($_.Matches[0].Groups[2].Value)" } | Sort-Object -Unique)
-        $missing = @($clLocals | Where-Object { $ourLocals -notcontains $_ })
+        $clLocals = @(& $dumpbin /nologo /symbols "out\x64\mangle_cl.obj" | Select-String $localPattern | ForEach-Object { "$($_.Matches[0].Groups[1].Value) $($_.Matches[0].Groups[2].Value)" } | Sort-Object -Unique -CaseSensitive)
+        $ourLocals = @(& $dumpbin /nologo /symbols "out\x64\mangle6.obj" | Select-String $localPattern | ForEach-Object { "$($_.Matches[0].Groups[1].Value) $($_.Matches[0].Groups[2].Value)" } | Sort-Object -Unique -CaseSensitive)
+        $missing = @($clLocals | Where-Object { $ourLocals -cnotcontains $_ })
         if ($missing.Count -eq 0 -and $clLocals.Count -ge 6) { Write-Host "  ok   sample-mangle: all $($clLocals.Count) static locals have cl's names and linkage" }
         else { Write-Host "  FAIL sample-mangle: $($missing.Count) of $($clLocals.Count) static locals differ from cl's:"; $missing | ForEach-Object { Write-Host "    cl: $_" }; $failed++ }
     }
@@ -868,16 +959,16 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
     if ($rc -ne 0 -or -not (Test-Path "out\x64\libnames6.obj") -or $c6 -notmatch 'sema: 0 error') { Write-Host "  FAIL --compile6 of sample-mangle\libnames.cpp:"; Write-Host $c6; $failed++ }
     else {
         $namesPattern = 'SECT\S+\s+\S+(?: \(\))?\s+External\s+\| (\?\S*names@@\S*)'
-        $clNames = @(& $dumpbin /nologo /symbols "out\x64\libnames_cl.obj" | Select-String $namesPattern | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
-        $ourNames = @(& $dumpbin /nologo /symbols "out\x64\libnames6.obj" | Select-String $namesPattern | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
-        $diff = @(Compare-Object $clNames $ourNames)
+        $clNames = @(& $dumpbin /nologo /symbols "out\x64\libnames_cl.obj" | Select-String $namesPattern | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique -CaseSensitive)
+        $ourNames = @(& $dumpbin /nologo /symbols "out\x64\libnames6.obj" | Select-String $namesPattern | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique -CaseSensitive)
+        $diff = @(Compare-Object -CaseSensitive $clNames $ourNames)
         if ($diff.Count -eq 0 -and $clNames.Count -ge 23) { Write-Host "  ok   libnames.cpp: the $($clNames.Count) names it defines over the strings, the streams, complex, valarray, locale and strstream are cl's (its own headers)" }
         else { Write-Host "  FAIL libnames.cpp: names differ from cl's (its own headers):"; $diff | ForEach-Object { Write-Host "    $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
         # the standard stream objects it refers to (defined in libcpp/iostream.cpp) have cl's names too
         $streamPattern = 'UNDEF\s+notype\s+External\s+\| (\?w?c(in|out|err|log)@std@@\S*)'
-        $clStreams = @(& $dumpbin /nologo /symbols "out\x64\libnames_cl.obj" | Select-String $streamPattern | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
-        $ourStreams = @(& $dumpbin /nologo /symbols "out\x64\libnames6.obj" | Select-String $streamPattern | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
-        $diff = @(Compare-Object $clStreams $ourStreams)
+        $clStreams = @(& $dumpbin /nologo /symbols "out\x64\libnames_cl.obj" | Select-String $streamPattern | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique -CaseSensitive)
+        $ourStreams = @(& $dumpbin /nologo /symbols "out\x64\libnames6.obj" | Select-String $streamPattern | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique -CaseSensitive)
+        $diff = @(Compare-Object -CaseSensitive $clStreams $ourStreams)
         if ($diff.Count -eq 0 -and $clStreams.Count -eq 8) { Write-Host "  ok   libnames.cpp: cin, cout, cerr, clog and their wide forms are named as cl names them" }
         else { Write-Host "  FAIL libnames.cpp: the standard streams' names differ from cl's:"; $diff | ForEach-Object { Write-Host "    $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
     }
@@ -906,7 +997,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
             $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\iostreamL${lvl}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
             if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
             $got = & ".\out\x64\${nm}.exe" 2>&1 | Out-String
-            if ($LASTEXITCODE -eq 0 -and $got -eq $want) { Write-Host "  ok   $prog.cpp (-O$lvl) prints what cl's build with its own headers prints ($(($want -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
+            if ($LASTEXITCODE -eq 0 -and $got -ceq $want) { Write-Host "  ok   $prog.cpp (-O$lvl) prints what cl's build with its own headers prints ($(($want -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
             else { Write-Host "  FAIL $prog.cpp (-O$lvl, exit $LASTEXITCODE) differs from cl's build:"; Write-Host "  cl:"; Write-Host $want; Write-Host "  cppparse:"; Write-Host $got; $failed++ }
         }
     }
@@ -987,10 +1078,14 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         @{ unit = "comment-unterminated"; expect = @("comment-unterminated.cpp(2): error: unterminated comment (cl C1071)") },
         @{ unit = "if-unterminated"; expect = @("if-unterminated.cpp(3): error: #if without #endif at end of file (cl C1070)") },
         @{ unit = "diagnostics"; expect = @("diagnostics.cpp(17): error S150: 'Priv::secret': cannot access private member declared in class 'Priv' (cl C2248)", "diagnostics.cpp(18): error S151: 'Ab': cannot instantiate abstract class ('f' is pure virtual) (cl C2259)", "diagnostics.cpp(19): error S151: 'Ab': cannot instantiate abstract class", "diagnostics.cpp(20): error S152: 'RefMem::operator=' cannot be generated: 'RefMem' has a data member 'r' of reference type (cl C2582)", "diagnostics.cpp(21): error S152: 'Holder::operator=' cannot be generated: 'Holder' has a data member 'm' whose class cannot be assigned", "diagnostics.cpp(9): error S150: 'Base::priv': cannot access private member declared in class 'Base'", "diagnostics.cpp(22): error S150: 'Base::prot': cannot access protected member declared in class 'Base'", "diagnostics.cpp(23): error S150: 'Hidden::Hidden': cannot access private member declared in class 'Hidden'", "diagnostics.cpp(14): error: expected ')' after the parameter list near '{'", "diagnostics.cpp(24): error: expected an expression near ';'") },
-        @{ unit = "convtmpl-refused"; expect = @("convtmpl-refused.cpp(10): error S109: no conversion from V to an integral type (cl C2450)", "convtmpl-refused.cpp(11): error S109: no operator+ for V and int", "convtmpl-refused.cpp(12): error S109: no operator- for V", "convtmpl-refused.cpp(13): error S109: cannot index int* with V", "convtmpl-refused.cpp(14): error S109: invalid operands for +=: int and V", "convtmpl-refused.cpp(15): error S109: no operator== for V and int", "convtmpl-refused.cpp(16): error S105: cannot initialise 'i' of type int from P", "convtmpl-refused.cpp(17): error S105: cannot initialise 'i' of type int from const G", "convtmpl-refused.cpp(18): error S150: 'A::operator<int> int': cannot access private member declared in class 'A' (cl C2248)", "convtmpl-refused.cpp(19): error S106: call to f is ambiguous"); errors = 10 },
+        @{ unit = "convtmpl-refused"; expect = @("convtmpl-refused.cpp(10): error S109: no conversion from V to an integral type (cl C2450)", "convtmpl-refused.cpp(11): error S109: no operator+ for V and int", "convtmpl-refused.cpp(12): error S109: no operator- for V", "convtmpl-refused.cpp(13): error S109: no operator[] for int[3] and V", "convtmpl-refused.cpp(14): error S109: invalid operands for +=: int and V", "convtmpl-refused.cpp(15): error S109: no operator== for V and int", "convtmpl-refused.cpp(16): error S105: cannot initialise 'i' of type int from P", "convtmpl-refused.cpp(17): error S105: cannot initialise 'i' of type int from const G", "convtmpl-refused.cpp(18): error S150: 'A::operator<int> int': cannot access private member declared in class 'A' (cl C2248)", "convtmpl-refused.cpp(19): error S106: call to f is ambiguous"); errors = 10 },
 @{ unit = "convref-refused"; expect = @("convref-refused.cpp(13): error S105: cannot convert X to int&: 'X::operator int' returns no lvalue of that type (cl C2440)", "convref-refused.cpp(14): error S105: cannot convert V to int&: 'V::operator<int> int' returns no lvalue of that type (cl C2440)", "convref-refused.cpp(15): error S105: cannot initialise 'r' of type int& from C", "convref-refused.cpp(16): error S105: cannot initialise 'r' of type int& from const D", "convref-refused.cpp(17): error S105: cannot initialise 'r' of type int& from X", "convref-refused.cpp(18): error S105: cannot initialise 'r' of type long& from IR", "convref-refused.cpp(19): error S105: cannot initialise 'r' of type int& from K", "convref-refused.cpp(20): error S105: cannot convert IR to long&: 'IR::operator int &' returns no lvalue of that type (cl C2440)", "convref-refused.cpp(21): error S105: cannot initialise 'r' of type int& from volatile VK"); errors = 9 },
 @{ unit = "partial-order-refused"; expect = @("partial-order-refused.cpp(22): error S166: more than one partial specialisation matches the template argument list of 'X<int*, int*>' (cl C2752)", "partial-order-refused.cpp(23): error S166: more than one partial specialisation matches the template argument list of 'V<0, 0>'", "partial-order-refused.cpp(24): error S166: more than one partial specialisation matches the template argument list of 'Is<const volatile int>'", "partial-order-refused.cpp(25): error S166: more than one partial specialisation matches the template argument list of 'W<int, 0>'", "partial-order-refused.cpp(26): error S166: more than one partial specialisation matches the template argument list of 'K<int, int>'", "partial-order-refused.cpp(27): error S166: more than one partial specialisation matches the template argument list of 'X<long*, long*>'", "partial-order-refused.cpp(6): note S166: could be 'X<T *, U>'", "partial-order-refused.cpp(7): note S166: or 'X<T, U *>'"); errors = 6 },
-        @{ unit = "ambiguous"; expect = @("ambiguous.cpp(12): error S105: cannot initialise 'p1' of type A* from D*", "ambiguous.cpp(13): error S143: ambiguous conversions from 'D*' to 'A*'", "ambiguous.cpp(14): error S143:", "ambiguous.cpp(15): error S144: ambiguous access of 'a' in 'D'", "ambiguous.cpp(16): error S144: ambiguous access of 'f'", "ambiguous.cpp(17): error S105: cannot convert D to the return type A&", "ambiguous.cpp(26): error S145: 'XD': ambiguous inheritance of 'XV::f', overridden by 'XL::f' and 'XR::f' (cl C2250)", "ambiguous.cpp(34): error S144: ambiguous access of 'a' in 'YD'", "ambiguous.cpp(34): error S144: ambiguous access of 'f' in 'YD'", "ambiguous.cpp(34): error S144: ambiguous access of 's' in 'YD'", "ambiguous.cpp(35): error S144: ambiguous access of 'a' in 'YD'", "ambiguous.cpp(36): error S144: ambiguous access of 'f' in 'YD'", "ambiguous.cpp(37): error S144: ambiguous access of 'a' in 'YD'", "ambiguous.cpp(38): error S144: ambiguous access of 'a' in 'D2'", "ambiguous.cpp(38): error S144: ambiguous access of 'f' in 'D2'", "ambiguous.cpp(42): error S144: ambiguous access of 'v' in 'YY'"); errors = 17 }
+        @{ unit = "ambiguous"; expect = @("ambiguous.cpp(12): error S105: cannot initialise 'p1' of type A* from D*", "ambiguous.cpp(13): error S143: ambiguous conversions from 'D*' to 'A*'", "ambiguous.cpp(14): error S143:", "ambiguous.cpp(15): error S144: ambiguous access of 'a' in 'D'", "ambiguous.cpp(16): error S144: ambiguous access of 'f'", "ambiguous.cpp(17): error S105: cannot convert D to the return type A&", "ambiguous.cpp(26): error S145: 'XD': ambiguous inheritance of 'XV::f', overridden by 'XL::f' and 'XR::f' (cl C2250)", "ambiguous.cpp(34): error S144: ambiguous access of 'a' in 'YD'", "ambiguous.cpp(34): error S144: ambiguous access of 'f' in 'YD'", "ambiguous.cpp(34): error S144: ambiguous access of 's' in 'YD'", "ambiguous.cpp(35): error S144: ambiguous access of 'a' in 'YD'", "ambiguous.cpp(36): error S144: ambiguous access of 'f' in 'YD'", "ambiguous.cpp(37): error S144: ambiguous access of 'a' in 'YD'", "ambiguous.cpp(38): error S144: ambiguous access of 'a' in 'D2'", "ambiguous.cpp(38): error S144: ambiguous access of 'f' in 'D2'", "ambiguous.cpp(42): error S144: ambiguous access of 'v' in 'YY'"); errors = 17 },
+        @{ unit = "ambiguous-call-refused"; expect = @("ambiguous-call-refused.cpp(26): error S106: call to operator/ is ambiguous", "ambiguous-call-refused.cpp(27): error S106: call to g2 is ambiguous", "ambiguous-call-refused.cpp(28): error S106: call to h is ambiguous", "ambiguous-call-refused.cpp(29): error S106: call to S::S is ambiguous", "ambiguous-call-refused.cpp(30): error S106: call to S::m is ambiguous", "ambiguous-call-refused.cpp(31): error S106: call to k is ambiguous", "ambiguous-call-refused.cpp(32): error S106: call to t is ambiguous", "ambiguous-call-refused.cpp(33): error S106: call to u is ambiguous", "ambiguous-call-refused.cpp(34): error S106: call to V::operator() is ambiguous", "ambiguous-call-refused.cpp(35): error S106: call to S::S is ambiguous"); errors = 10 },
+        @{ unit = "operator-ambiguous-refused"; expect = @("operator-ambiguous-refused.cpp(23): error S106: call to operator+ is ambiguous", "operator-ambiguous-refused.cpp(24): error S106: call to operator* is ambiguous", "operator-ambiguous-refused.cpp(25): error S106: call to operator% is ambiguous", "operator-ambiguous-refused.cpp(26): error S106: call to operator<< is ambiguous", "operator-ambiguous-refused.cpp(27): error S150: 'H::operator-': cannot access private member declared in class 'H'", "operator-ambiguous-refused.cpp(28): error S106: call to operator& is ambiguous"); errors = 6 },
+        @{ unit = "builtin-ambiguous-refused"; expect = @("builtin-ambiguous-refused.cpp(18): error S106: call to operator+ is ambiguous", "builtin-ambiguous-refused.cpp(19): error S106: call to operator< is ambiguous", "builtin-ambiguous-refused.cpp(20): error S106: call to operator+ is ambiguous", "builtin-ambiguous-refused.cpp(21): error S106: ambiguous conversion from Y to bool for the built-in operator||", "builtin-ambiguous-refused.cpp(22): error S106: call to operator+ is ambiguous", "builtin-ambiguous-refused.cpp(23): error S106: call to operator- is ambiguous", "builtin-ambiguous-refused.cpp(24): error S109: no operator% for X and int"); errors = 7 },
+        @{ unit = "builtin-operand-refused"; expect = @("builtin-operand-refused.cpp(18): error S106: call to operator- is ambiguous", "builtin-operand-refused.cpp(19): error S109: no operator++ for CR", "builtin-operand-refused.cpp(20): error S109: no operator~ for X", "builtin-operand-refused.cpp(21): error S109: no operator* for VP", "builtin-operand-refused.cpp(22): error S106: call to operator+= is ambiguous", "builtin-operand-refused.cpp(23): error S109: invalid operands for %=: int and X", "builtin-operand-refused.cpp(24): error S106: call to operator[] is ambiguous"); errors = 7 }
     )
     foreach ($r in $rejects) {
         $nm = "front-$($r.unit)"
@@ -1060,7 +1155,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $c = $Matches[1]; $got += "$c size $($Matches[2])"
         foreach ($m in [regex]::Matches($ln, 'vbtable(@[\w/]+)?@-?\d+:(\S+)')) { $got += "$c vbtable@$($m.Groups[1].Value.TrimStart('@')):$($m.Groups[2].Value)" }
     }
-    $diff = @(Compare-Object ($want | Sort-Object) ($got | Sort-Object))
+    $diff = @(Compare-Object -CaseSensitive ($want | Sort-Object) ($got | Sort-Object))
     if ($want.Count -ge 20 -and $diff.Count -eq 0) { Write-Host "  ok   vbase-layout.cpp: sizes and vbtables of $(($want | Where-Object { $_ -match ' size ' }).Count) classes as cl lays them out" }
     else { Write-Host "  FAIL vbase-layout.cpp layout differs from cl's:"; $diff | ForEach-Object { Write-Host "    $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
     # front.cpp: built by cl (the reference) and by cppparse at -O0 and -O2; the programs must print the same lines
@@ -1076,7 +1171,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
         if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
         $got = & ".\out\x64\${nm}.exe" 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $got -eq $want) { Write-Host "  ok   front.cpp (-O$lvl) prints what cl's build prints ($(($want -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
+        if ($LASTEXITCODE -eq 0 -and $got -ceq $want) { Write-Host "  ok   front.cpp (-O$lvl) prints what cl's build prints ($(($want -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
         else { Write-Host "  FAIL front.cpp (-O$lvl, exit $LASTEXITCODE) differs from cl's build:"; Write-Host "  cl:"; Write-Host $want; Write-Host "  cppparse:"; Write-Host $got; $failed++ }
     }
     # a pointer difference divides the distance by the element size as cl /Od does: not at all for one byte, by a shift
@@ -1298,7 +1393,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
         if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
         $got = & ".\out\x64\${nm}.exe" 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $got -eq $want) { Write-Host "  ok   copies.cpp (-O$lvl) logs the copies and destructions of cl $clOpt ($(($want -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
+        if ($LASTEXITCODE -eq 0 -and $got -ceq $want) { Write-Host "  ok   copies.cpp (-O$lvl) logs the copies and destructions of cl $clOpt ($(($want -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
         else { Write-Host "  FAIL copies.cpp (-O$lvl, exit $LASTEXITCODE) differs from cl $clOpt's build:"; Write-Host "  cl:"; Write-Host $want; Write-Host "  cppparse:"; Write-Host $got; $failed++ }
     }
     # alttok.cpp: the alternative tokens, digraphs and trigraphs of C++98 (2.5, 2.3) mean their primary tokens, and
@@ -1315,7 +1410,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
         if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
         $got = & ".\out\x64\${nm}.exe" 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $got -eq $want -and $want -match 'str a and b\|x<:1:>\|%: y' -and $want -match 'strlit 1') { Write-Host "  ok   alttok.cpp (-O$lvl): alternative tokens, digraphs and trigraphs as cl /permissive- /Zc:trigraphs reads them, # keeps their spelling" }
+        if ($LASTEXITCODE -eq 0 -and $got -ceq $want -and $want -match 'str a and b\|x<:1:>\|%: y' -and $want -match 'strlit 1') { Write-Host "  ok   alttok.cpp (-O$lvl): alternative tokens, digraphs and trigraphs as cl /permissive- /Zc:trigraphs reads them, # keeps their spelling" }
         else { Write-Host "  FAIL alttok.cpp (-O$lvl, exit $LASTEXITCODE) differs from cl's build:"; Write-Host "  cl:"; Write-Host $want; Write-Host "  cppparse:"; Write-Host $got; $failed++ }
     }
     # ucn.cpp: universal character names (2.2/2, Annex E). In identifiers: the program built by cl against cppparse's
@@ -1335,7 +1430,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\ucn_other.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
         if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj with cl's ucn_other.obj:"; Write-Host $clOut; $failed++; continue }
         $got = & ".\out\x64\${nm}.exe" 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $got -eq $want -and $want -match 'names 343374' -and $want -match 'n2 2: 80 00' -and $want -match '#if: a narrow') { Write-Host "  ok   ucn.cpp (-O$lvl): universal character names in identifiers (linked with cl's object) and in literals as cl reads them" }
+        if ($LASTEXITCODE -eq 0 -and $got -ceq $want -and $want -match 'names 343374' -and $want -match 'n2 2: 80 00' -and $want -match '#if: a narrow') { Write-Host "  ok   ucn.cpp (-O$lvl): universal character names in identifiers (linked with cl's object) and in literals as cl reads them" }
         else { Write-Host "  FAIL ucn.cpp (-O$lvl, exit $LASTEXITCODE) differs from cl's build:"; Write-Host "  cl:"; Write-Host $want; Write-Host "  cppparse:"; Write-Host $got; $failed++ }
     }
     # -E keeps the names as written (cl /EP prints them in the code page, which does not read back: no comparison)
@@ -1358,7 +1453,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
         if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
         $got = & ".\out\x64\${nm}.exe" 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $got -eq $want -and $want -match 'explorder named 28 32 2 2 20 10 2 4' -and $want -match 'friends 7 7 8 9 14 21 2 8 6 5 5' -and $want -match 'protected 15 14 26 5 5 5 4' -and $want -match 'tiarray \.\$\$BY02H\|\.\$\$BY114H\|\.\$\$BY01\$\$CBH\|' -and $want -match 'tiarray \.PEAY02\$\$CBH\|\.PEAY112H\|' -and $want -match 'explorder 24 9 8 31 192151 322 4' -and $want -match 'newarr V new\[\] 104' -and $want -match 'newarr C delete\[\] placement 124 9' -and $want -match 'newarr live 0' -and $want -match 'mpdown VW2 fw\[16\] 0 0 fs\[16\] 0 8 fs2\[16\] 0 4' -and $want -match 'mpdown K2 nv\[12\] 48 40 0 s\[12\] 0 40 4' -and $want -match 'elab 4 5 1 6' -and $want -match 'deducecv 4 7 3 4 25 3' -and $want -match 'deducecv 1 0 1 0 1' -and $want -match 'arrparm 249' -and $want -match 'qualdeduce 11 3 12 8 20 72' -and $want -match 'qualdeduce 1 2 105 203 8 16 9 3\.5' -and $want -match 'protstatic 32 64 15' -and $want -match 'specconst 2 13 20 2' -and $want -match 'newhide 7 7 7 4' -and $want -match 'opaccess 161 109 -21 42' -and $want -match 'typeaccess 11 8 19 42' -and $want -match 'dtoraccess 1 134' -and $want -match 'friendtmpl 35 36 14 1 0' -and $want -match 'baseaccess 14 2 7 7 5 16 10' -and $want -match 'fnarr 4 2 8 4 4 15 11 0 0 9 31' -and $want -match 'fnref 41 2 8 2 10 14' -and $want -match 'accessrest 12 13 9 6 8 7 17' -and $want -match 'fnarr2 20 20 1 4 7 2 10 100 60') { Write-Host "  ok   front2.cpp (-O$lvl) prints what cl's build prints ($(($want -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
+        if ($LASTEXITCODE -eq 0 -and $got -ceq $want -and $want -match 'explorder named 28 32 2 2 20 10 2 4' -and $want -match 'friends 7 7 8 9 14 21 2 8 6 5 5' -and $want -match 'protected 15 14 26 5 5 5 4' -and $want -match 'tiarray \.\$\$BY02H\|\.\$\$BY114H\|\.\$\$BY01\$\$CBH\|' -and $want -match 'tiarray \.PEAY02\$\$CBH\|\.PEAY112H\|' -and $want -match 'explorder 24 9 8 31 192151 322 4' -and $want -match 'newarr V new\[\] 104' -and $want -match 'newarr C delete\[\] placement 124 9' -and $want -match 'newarr live 0' -and $want -match 'mpdown VW2 fw\[16\] 0 0 fs\[16\] 0 8 fs2\[16\] 0 4' -and $want -match 'mpdown K2 nv\[12\] 48 40 0 s\[12\] 0 40 4' -and $want -match 'elab 4 5 1 6' -and $want -match 'deducecv 4 7 3 4 25 3' -and $want -match 'deducecv 1 0 1 0 1' -and $want -match 'arrparm 249' -and $want -match 'qualdeduce 11 3 12 8 20 72' -and $want -match 'qualdeduce 1 2 105 203 8 16 9 3\.5' -and $want -match 'protstatic 32 64 15' -and $want -match 'specconst 2 13 20 2' -and $want -match 'newhide 7 7 7 4' -and $want -match 'opaccess 161 109 -21 42' -and $want -match 'typeaccess 11 8 19 42' -and $want -match 'dtoraccess 1 134' -and $want -match 'friendtmpl 35 36 14 1 0' -and $want -match 'baseaccess 14 2 7 7 5 16 10' -and $want -match 'fnarr 4 2 8 4 4 15 11 0 0 9 31' -and $want -match 'fnref 41 2 8 2 10 14' -and $want -match 'accessrest 12 13 9 6 8 7 17' -and $want -match 'fnarr2 20 20 1 4 7 2 10 100 60') { Write-Host "  ok   front2.cpp (-O$lvl) prints what cl's build prints ($(($want -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
         else { Write-Host "  FAIL front2.cpp (-O$lvl, exit $LASTEXITCODE) differs from cl's build:"; Write-Host "  cl:"; Write-Host $want; Write-Host "  cppparse:"; Write-Host $got; $failed++ }
     }
     # parameters declared as arrays decorate as cl's const pointers (front2.cpp arrparm::, the names cl gives them)
@@ -1400,7 +1495,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
             $ErrorActionPreference = $eap
             if ($rc -ne 0) { Write-Host "  FAIL clang-cl $copt of sample-front\covariant-vbase.cpp:"; Write-Host $ccOut; $failed++; continue }
             $refCov = ((& ".\out\x64\${nm}_clang.exe" 2>&1 | Out-String) -replace "`r", "")
-            if ($LASTEXITCODE -ne 0 -or $refCov -ne $wantCov) { Write-Host "  FAIL covariant-vbase.cpp: clang-cl $copt does not print the lines the standard requires (exit $LASTEXITCODE):"; Write-Host $refCov; $failed++; continue }
+            if ($LASTEXITCODE -ne 0 -or $refCov -cne $wantCov) { Write-Host "  FAIL covariant-vbase.cpp: clang-cl $copt does not print the lines the standard requires (exit $LASTEXITCODE):"; Write-Host $refCov; $failed++; continue }
         }
         $eap = $ErrorActionPreference; $ErrorActionPreference = "SilentlyContinue"
         $c6 = & $exe --compile6 "-O$lvl" --obj --msvc-mangling -I ..\include -o out\x64 -n $nm "..\examples\sample-front\covariant-vbase.cpp" 2>&1 | Out-String
@@ -1409,7 +1504,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
         if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
         $got = ((& ".\out\x64\${nm}.exe" 2>&1 | Out-String) -replace "`r", "")
-        if ($LASTEXITCODE -eq 0 -and $got -eq $refCov) { Write-Host "  ok   covariant-vbase.cpp (-O$lvl): the overrider in another virtual base returns the adjusted pointer (4 lines, as clang-cl's build and the standard's)" }
+        if ($LASTEXITCODE -eq 0 -and $got -ceq $refCov) { Write-Host "  ok   covariant-vbase.cpp (-O$lvl): the overrider in another virtual base returns the adjusted pointer (4 lines, as clang-cl's build and the standard's)" }
         else { Write-Host "  FAIL covariant-vbase.cpp (-O$lvl, exit $LASTEXITCODE):"; Write-Host $got; $failed++ }
     }
     # covariant-variadic.cpp: a variadic function overridden with a covariant return type that moves the pointer; cl
@@ -1425,7 +1520,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
         if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
         $got = ((& ".\out\x64\${nm}.exe" 2>&1 | Out-String) -replace "`r", "")
-        if ($LASTEXITCODE -eq 0 -and $got -eq $wantVar) { Write-Host "  ok   covariant-variadic.cpp (-O$lvl): the overridden slots return the adjusted pointer and reference, the two bodies share their static locals (5 lines)" }
+        if ($LASTEXITCODE -eq 0 -and $got -ceq $wantVar) { Write-Host "  ok   covariant-variadic.cpp (-O$lvl): the overridden slots return the adjusted pointer and reference, the two bodies share their static locals (5 lines)" }
         else { Write-Host "  FAIL covariant-variadic.cpp (-O$lvl, exit $LASTEXITCODE):"; Write-Host $got; $failed++ }
     }
     $asmCov = if (Test-Path "out\x64\covvbx_06.asm") { Get-Content "out\x64\covvbx_06.asm" -Raw } else { "" }
@@ -1470,10 +1565,10 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
                 $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
                 if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
                 $got = ((& ".\out\x64\${nm}.exe" 2>&1 | Out-String) -replace "`r", "")
-                if ($LASTEXITCODE -eq 0 -and $got -eq $wantVbf) { $sameIn += $eh; continue }
+                if ($LASTEXITCODE -eq 0 -and $got -ceq $wantVbf) { $sameIn += $eh; continue }
                 Write-Host "  FAIL vbase-first.cpp (-O$lvl --eh=$eh, exit $LASTEXITCODE) differs from cl's build:"
                 $wantL = $wantVbf -split "`n"; $gotL = $got -split "`n"; $shown = 0
-                for ($li = 0; $li -lt [Math]::Max($wantL.Count, $gotL.Count) -and $shown -lt 8; $li++) { if ($wantL[$li] -ne $gotL[$li]) { Write-Host "         cl:       $($wantL[$li])"; Write-Host "         cppparse: $($gotL[$li])"; $shown++ } }
+                for ($li = 0; $li -lt [Math]::Max($wantL.Count, $gotL.Count) -and $shown -lt 8; $li++) { if ($wantL[$li] -cne $gotL[$li]) { Write-Host "         cl:       $($wantL[$li])"; Write-Host "         cppparse: $($gotL[$li])"; $shown++ } }
                 $failed++
             }
             if ($sameIn.Count -eq 3) { Write-Host "  ok   vbase-first.cpp (-O$lvl): the overrides reach the tables of the bases named after a virtual base; prints what cl's build prints in the models $($sameIn -join ', ') ($vbfLines lines)" }
@@ -1485,7 +1580,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
                 if ($k -match '@covm@@') { $vfApart++; continue }
                 if (-not $ourVf.ContainsKey($k)) { $vfDiff += "$k is not in cppparse's listing"; continue }
                 $slotsCl = $clVf[$k] -join ' '; $slotsOur = $ourVf[$k] -join ' '
-                if ($slotsCl -eq $slotsOur) { $vfSame++ } else { $vfDiff += "${k}: cl [$slotsCl], cppparse [$slotsOur]" }
+                if ($slotsCl -ceq $slotsOur) { $vfSame++ } else { $vfDiff += "${k}: cl [$slotsCl], cppparse [$slotsOur]" }
             }
             if ($vfDiff.Count -eq 0 -and $vfSame -ge 200) { Write-Host "  ok   vbase-first.cpp (-O0): the $vfSame vftables hold what cl's hold, slot for slot, adjustor thunks included ($vfApart of namespace covm apart, G47)" }
             else { Write-Host "  FAIL vbase-first.cpp (-O0): $($vfDiff.Count) vftable(s) differ from cl's, $vfSame are the same:"; $vfDiff | Select-Object -First 8 | ForEach-Object { Write-Host "         $_" }; $failed++ }
@@ -1553,11 +1648,22 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         @("partial-build.cpp", 130, 4, "the subobjects already built are destroyed, newest first, when a constructor throws partway through an implicit copy constructor or a brace initialiser: bases, virtual bases, members, array elements, polymorphic classes, class templates, nested aggregates, arrays with fewer initialisers than elements, scalar members whose initialiser throws, statics, objects in loops and handlers; every construction made to throw in turn (G116, G198)"),
         @("ref-bind.cpp", 10, 0, "a reference to const is bound to a temporary of a bit-field's value, not to its storage unit, and to the operand a conditional of an int and a const int lvalue chooses, not to a copy: locals, statics, namespace scope, arguments, reference members, casts, templates, behind parentheses, commas and assignments, conditionals with a bit-field operand, const variables with constant and other initialisers, the value of a cast to a reference (G125, G130)"),
         @("fn-template-address.cpp", 17, 0, "the address of a function template's specialisation that explicit template arguments name, with and without &: passed, assigned, initialised, returned, cast, in arrays and aggregates, called through the address, given to a deduced parameter, a default argument and a template argument; static and non-static member templates, value parameters, namespaces, overloaded templates chosen by the target's type, a parameter only the result type names (G224)"),
-        @("ref-member-aggregate.cpp", 12, 0, "an aggregate's reference member initialised in a brace list is bound to its initialiser: locals, statics, static data members, namespace scope seen by an earlier initialiser, nested aggregates and arrays with and without inner braces, references to classes, bases, arrays, functions, string literals, pointers and aggregates, temporaries, converted values and bit-fields, lifetimes and destruction order, a constructor that throws later in the list (G219, G180)"),
+        @("ref-member-aggregate.cpp", 11, 0, "an aggregate's reference member initialised in a brace list is bound to its initialiser: locals, statics, static data members, namespace scope (seen by an earlier initialiser: ref-member-static.cpp below), nested aggregates and arrays with and without inner braces, references to classes, bases, arrays, functions, string literals, pointers and aggregates, temporaries, converted values and bit-fields, lifetimes and destruction order, a constructor that throws later in the list (G219, G180)"),
         @("by-value-vs-reference.cpp", 16, 0, "a template's by-value specialisation against a non-template const reference, for functions, member functions, operator= beside the user-declared and the implicit copy assignment; two reference bindings ordered by cv, volatile, arrays and bases; a qualification conversion against a reference binding; a constructor template never copies its class (G218, G69, G120)"),
         @("derived-copy-init.cpp", 11, 0, "the copy-initialisation of a class from an object of a class derived from it through the converting constructor chosen: initialisers, arguments by value, return values, a middle class, a non-const reference, a default argument, a template constructor, an explicit one left out, private and ambiguous bases, throw and catch of the derived class (G195)"),
         @("conversion-candidates.cpp", 5, 0, "converting constructors and conversion functions in one overload resolution: the binding of the implied object parameter against the constructor parameter, const and non-const functions, a base class, a derived-to-base result, a conversion function template, in initialisations, arguments, references and assignments (G194)"),
-        @("user-address-of.cpp", 13, 0, "a user-declared unary operator& called for &x: a member, a non-member, one of a base, one found by argument-dependent lookup, inside templates; its result of any type, bound to references and passed on; the built-in & for &C::m and a class with a binary operator& only (G174)")
+        @("user-address-of.cpp", 13, 0, "a user-declared unary operator& called for &x: a member, a non-member, one of a base, one found by argument-dependent lookup, inside templates; its result of any type, bound to references and passed on; the built-in & for &C::m and a class with a binary operator& only (G174)"),
+        @("overload-best.cpp", 9, 0, "overload resolution with candidates each better in some argument: the one better than every other is called: operators of enumerations, ordinary functions, constructors, member functions, a function call operator, pointers to bases, function templates (G188)"),
+        @("operator-candidates.cpp", 41, 0, "the member and non-member candidates of an operator in one overload resolution, the left operand the members' implied object argument: every binary operator, unary and postfix ones, compound assignment, cv of the object, rvalue objects, bases, templates, lookup from a member function, using-declarations (G166)"),
+        @("builtin-candidates.cpp", 23, 0, "the built-in candidates of 13.6 beside user-declared operators: a user operator reached through worse conversions loses, && and || chosen built-in short-circuit, class operands reach double, float, long, bool and pointers through their conversion functions, pointer arithmetic and comparisons, enumerations (G167)"),
+        @("builtin-unary-compound.cpp", 26, 0, "a class operand converted by its conversion function in the built-in unary + - ~ *, prefix and postfix ++ -- through operator int&(), compound assignments to a non-class left operand, [] through operator int*() and a class index, ->* through a conversion to a pointer to a class, unary + of a pointer, ++ through a volatile reference result, a const and non-const pair of conversion functions (G83, G269)"),
+        @("forwarded-reads.cpp", 65, 0, "a value read or written through a pointer or a reference, then the object changed by its name, a member, an element, another pointer, a call, in a loop or another block; overlapping union members; one address read as several types; a store to a constant address; the end of a handler (G296, G297, G298, G300, G307)"),
+        @("loop-phis.cpp", 42, 0, "the values a loop starts with and the ones variables keep through it: continue, break, nested loops, a while over an outer variable, branches that change nothing; a value stored through a pointer and kept for the next round (G295, G299)"),
+        @("loop-motion.cpp", 71, 0, "what may not leave a loop: divisions whose divisor is tested or in a loop that never runs, reads through a pointer set on one way only, union members beside a float or double store, volatile objects and bit-fields another thread writes; a constant division that overflows in a branch not taken (G301, G302, G303, G305, G310)", @(0, 2, 3)),
+        @("unrolled-loops.cpp", 32, 0, "loops that may not be written out round by round: a step not in every round or in an inner loop, a condition with an effect, two jumps back, unsigned counters above 2^31; and plain counted loops with continue, break, return and goto (G304)", @(0, 2, 3)),
+        @("float-pun.cpp", 17, 0, "an int member written through a float or double pointer in a loop that reads it, by seventeen ways to such a pointer: -O2 goes by the bytes as cl does (G313)"),
+        @("float-shown.cpp", 12, 0, "an int member written as a float or double in a loop that reads it, where a cast in the function shows it, or in a plain struct or a class some union holds: read every time as cl does, -O3 too (G302)", @(0, 2, 3)),
+        @("volatile-bits.cpp", 16, 0, "how often a volatile bit-field is read and written, counted by a guarded page, and the values of assignments to one (G303)", @(0, 2, 3))
     )
     foreach ($ac in $againstCl) {
         $acFile = $ac[0]; $acBase = [IO.Path]::GetFileNameWithoutExtension($acFile) -replace '-', '_'
@@ -1568,7 +1674,9 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $wantAc = ((& ".\out\x64\${acBase}_cl.exe" 2>&1 | Out-String) -replace "`r", "")
         $acLines = @($wantAc -split "`n" | Where-Object { $_.Trim() }).Count
         if ($LASTEXITCODE -ne 0 -or $acLines -lt $ac[1]) { Write-Host "  FAIL ${acFile}: cl's build exits with $LASTEXITCODE and prints $acLines lines"; $failed++; continue }
-        foreach ($lvl in @(0, 2)) {
+        # -O0 and -O2, or the levels an entry names as its fifth element (-O3 too, where a pass of its own runs)
+        $acLevels = @(0, 2); if ($ac.Count -gt 4) { $acLevels = $ac[4] }
+        foreach ($lvl in $acLevels) {
             $sameIn = @()
             foreach ($eh in @("table", "sjlj", "cl")) {
                 $nm = "${acBase}_${lvl}_$eh"
@@ -1580,10 +1688,10 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
                 $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
                 if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
                 $got = ((& ".\out\x64\${nm}.exe" 2>&1 | Out-String) -replace "`r", "")
-                if ($LASTEXITCODE -eq 0 -and $got -eq $wantAc) { $sameIn += $eh; continue }
+                if ($LASTEXITCODE -eq 0 -and $got -ceq $wantAc) { $sameIn += $eh; continue }
                 Write-Host "  FAIL $acFile (-O$lvl --eh=$eh, exit $LASTEXITCODE) differs from cl's build:"
                 $wantL = $wantAc -split "`n"; $gotL = $got -split "`n"; $shown = 0
-                for ($li = 0; $li -lt [Math]::Max($wantL.Count, $gotL.Count) -and $shown -lt 8; $li++) { if ($wantL[$li] -ne $gotL[$li]) { Write-Host "         cl:       $($wantL[$li])"; Write-Host "         cppparse: $($gotL[$li])"; $shown++ } }
+                for ($li = 0; $li -lt [Math]::Max($wantL.Count, $gotL.Count) -and $shown -lt 8; $li++) { if ($wantL[$li] -cne $gotL[$li]) { Write-Host "         cl:       $($wantL[$li])"; Write-Host "         cppparse: $($gotL[$li])"; $shown++ } }
                 $failed++
             }
             if ($sameIn.Count -eq 3) { Write-Host "  ok   $acFile (-O$lvl): $($ac[3]); prints what cl's build prints in the models $($sameIn -join ', ') ($acLines lines)" }
@@ -1594,11 +1702,38 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
             foreach ($k in ($clVf.Keys | Sort-Object)) {
                 if (-not $ourVf.ContainsKey($k)) { $vfDiff += "$k is not in cppparse's listing"; continue }
                 $slotsCl = $clVf[$k] -join ' '; $slotsOur = $ourVf[$k] -join ' '
-                if ($slotsCl -eq $slotsOur) { $vfSame++ } else { $vfDiff += "${k}: cl [$slotsCl], cppparse [$slotsOur]" }
+                if ($slotsCl -ceq $slotsOur) { $vfSame++ } else { $vfDiff += "${k}: cl [$slotsCl], cppparse [$slotsOur]" }
             }
             if ($vfDiff.Count -eq 0 -and $vfSame -ge $ac[2]) { Write-Host "  ok   $acFile (-O0): the $vfSame vftables hold what cl's hold, slot for slot, adjustor thunks included" }
             else { Write-Host "  FAIL $acFile (-O0): $($vfDiff.Count) vftable(s) differ from cl's, $vfSame are the same:"; $vfDiff | Select-Object -First 8 | ForEach-Object { Write-Host "         $_" }; $failed++ }
         }
+    }
+    # what C++98 leaves to the implementation and cl's versions do differently (both conform): sample-front programs
+    # checked against cppparse's own expected output, not against cl's build, so that cppparse keeps its choice
+    # (rows G272, G273: cl 19.44 copies the prvalue a conditional chooses and initialises aggregates with reference
+    # members dynamically; cl 19.52 and cppparse do neither)
+    $ownExpected = @(
+        @("cond-elide.cpp", "L25 L26 | ?: 26 ~L26 ~L25 | scope`nL35 L36 | ?: 36 ~L36 ~L35 | scope`nL45 | ?: 45 ~L45 | scope", "the class prvalue operand a conditional chooses is bound without a copy (5.16/6, 12.8/15; G272)"),
+        @("ref-member-static.cpp", "early 1 1 1 7`n5 1 4 1 1", "aggregates of namespace scope with reference members bound to static objects are initialised statically, seen by an earlier initialiser (3.6.2; G273)")
+    )
+    foreach ($oe in $ownExpected) {
+        $oeFile = $oe[0]; $oeBase = [IO.Path]::GetFileNameWithoutExtension($oeFile) -replace '-', '_'; $sameIn = @()
+        foreach ($lvl in @(0, 2)) {
+            foreach ($eh in @("table", "sjlj", "cl")) {
+                $nm = "${oeBase}_${lvl}_$eh"
+                Remove-Item "out\x64\${nm}6.obj", "out\x64\${nm}6.asm" -ErrorAction SilentlyContinue
+                $eap = $ErrorActionPreference; $ErrorActionPreference = "SilentlyContinue"
+                $c6 = & $exe --compile6 "-O$lvl" "--eh=$eh" --obj --msvc-mangling -I ..\include -o out\x64 -n $nm "..\examples\sample-front\$oeFile" 2>&1 | Out-String
+                $rc = $LASTEXITCODE; $ErrorActionPreference = $eap
+                if ($rc -ne 0 -or -not (Test-Path "out\x64\${nm}6.obj")) { Write-Host "  FAIL --compile6 of sample-front\$oeFile at -O$lvl --eh=${eh}:"; Write-Host $c6; $failed++; continue }
+                $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
+                if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
+                $got = ((& ".\out\x64\${nm}.exe" 2>&1 | Out-String) -replace "`r", "").TrimEnd()
+                if ($LASTEXITCODE -eq 0 -and $got -ceq $oe[1]) { $sameIn += "-O$lvl --eh=$eh"; continue }
+                Write-Host "  FAIL $oeFile (-O$lvl --eh=$eh, exit $LASTEXITCODE) differs from its expected output:"; Write-Host "  expected:"; Write-Host $oe[1]; Write-Host "  cppparse:"; Write-Host $got; $failed++
+            }
+        }
+        if ($sameIn.Count -eq 6) { Write-Host "  ok   $oeFile`: $($oe[2]); prints its expected output at -O0 and -O2 in the models table, sjlj, cl" }
     }
     # a function type inside a type, decorated as cl decorates it (fnptr-param-cv.cpp, row G60): a parameter with the
     # cv its own parameter was written with, a template argument without, a back-reference, a typedef-declared function
@@ -1619,17 +1754,17 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
     else { Write-Host "  FAIL partial-order.cpp (-O0): the listing is missing or names a synthetic class (`$unique)"; $failed++ }
     # the specialisations of conversion function templates (conv-template.cpp, row G100): their decorated names
     # (??$?B<arguments>@<class>@@...) are cl's, and so are their CodeView procedure names with -g ("G::operator<int> int &")
-    $ctCl = if (Test-Path "out\x64\conv_template_cl.asm") { @(Select-String -Path "out\x64\conv_template_cl.asm" -Pattern '^(\?\?\$\?B\S*) PROC' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique) } else { @() }
-    $ctOur = if (Test-Path "out\x64\conv_template_0_table6.asm") { @(Select-String -Path "out\x64\conv_template_0_table6.asm" -Pattern '^(\?\?\$\?B\S*) PROC' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique) } else { @() }
-    if ($ctCl.Count -ge 29 -and ($ctCl -join ' ') -eq ($ctOur -join ' ')) { Write-Host "  ok   conv-template.cpp (-O0): the $($ctCl.Count) specialisations of conversion function templates are decorated as cl decorates them (??`$?B...)" }
+    $ctCl = if (Test-Path "out\x64\conv_template_cl.asm") { @(Select-String -Path "out\x64\conv_template_cl.asm" -Pattern '^(\?\?\$\?B\S*) PROC' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique -CaseSensitive) } else { @() }
+    $ctOur = if (Test-Path "out\x64\conv_template_0_table6.asm") { @(Select-String -Path "out\x64\conv_template_0_table6.asm" -Pattern '^(\?\?\$\?B\S*) PROC' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique -CaseSensitive) } else { @() }
+    if ($ctCl.Count -ge 29 -and ($ctCl -join ' ') -ceq ($ctOur -join ' ')) { Write-Host "  ok   conv-template.cpp (-O0): the $($ctCl.Count) specialisations of conversion function templates are decorated as cl decorates them (??`$?B...)" }
     else { Write-Host "  FAIL conv-template.cpp (-O0): the decorated names of the specialisations differ: cl [$($ctCl -join ' ')], cppparse [$($ctOur -join ' ')]"; $failed++ }
     $clOut = & $cl /nologo /c /EHsc /W3 /Od /Z7 "/Foout\x64\conv_template_z7.obj" "..\examples\sample-front\conv-template.cpp" 2>&1 | Out-String
     $eap = $ErrorActionPreference; $ErrorActionPreference = "SilentlyContinue"
     $c6 = & $exe --compile6 -O0 -g --obj --msvc-mangling -I ..\include -o out\x64 -n conv_template_g "..\examples\sample-front\conv-template.cpp" 2>&1 | Out-String
     $ErrorActionPreference = $eap
-    $cvNames = { param($obj) if (-not (Test-Path $obj)) { return @() }; $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $obj).Path)); @([regex]::Matches($text, '[A-Za-z0-9_:<>]*::operator<[^\x00]*') | ForEach-Object { $_.Value } | Sort-Object -Unique) }
+    $cvNames = { param($obj) if (-not (Test-Path $obj)) { return @() }; $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $obj).Path)); @([regex]::Matches($text, '[A-Za-z0-9_:<>]*::operator<[^\x00]*') | ForEach-Object { $_.Value } | Sort-Object -Unique -CaseSensitive) }
     $cvCl = & $cvNames "out\x64\conv_template_z7.obj"; $cvOur = & $cvNames "out\x64\conv_template_g6.obj"
-    if ($cvCl.Count -ge 28 -and ($cvCl -join '|') -eq ($cvOur -join '|')) { Write-Host "  ok   conv-template.cpp (-O0 -g): the $($cvCl.Count) CodeView procedure names of the specialisations are cl's (""$($cvCl[0])"" and the others)" }
+    if ($cvCl.Count -ge 28 -and ($cvCl -join '|') -ceq ($cvOur -join '|')) { Write-Host "  ok   conv-template.cpp (-O0 -g): the $($cvCl.Count) CodeView procedure names of the specialisations are cl's (""$($cvCl[0])"" and the others)" }
     else { Write-Host "  FAIL conv-template.cpp (-O0 -g): the CodeView names differ: cl [$($cvCl -join '|')], cppparse [$($cvOur -join '|')]"; $failed++ }
     # MatrixTest.cpp (Matrix.hpp, Vector.hpp; asserts and streams) against cl: member templates of class templates,
     # injected class names with arguments, a function template declared before its definition. std::cout comes
@@ -1646,7 +1781,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         $clOut = Link-Program @("out\x64\${nm}6.obj", "out\x64\iostreamL${lvl}6.obj", "out\x64\cppparse_rt.obj") "out\x64\${nm}.exe" | Out-String
         if ($LASTEXITCODE -ne 0) { Write-Host "  FAIL link of ${nm}6.obj:"; Write-Host $clOut; $failed++; continue }
         $got = & ".\out\x64\${nm}.exe" 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $got -eq $want) { Write-Host "  ok   MatrixTest.cpp (-O$lvl) runs and prints what cl's build prints ($(($want -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
+        if ($LASTEXITCODE -eq 0 -and $got -ceq $want) { Write-Host "  ok   MatrixTest.cpp (-O$lvl) runs and prints what cl's build prints ($(($want -split "`n" | Where-Object { $_.Trim() }).Count) lines)" }
         else { Write-Host "  FAIL MatrixTest.cpp (-O$lvl, exit $LASTEXITCODE) differs from cl's build:"; Write-Host "  cl:"; Write-Host $want; Write-Host "  cppparse:"; Write-Host $got; $failed++ }
     }
     if ($failed -ne 0) { throw "$failed front-end check(s) failed" }
@@ -1883,7 +2018,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
     function Test-Methods([string]$what, $a, $b, [string]$ok) {
         if ($diaTypes -eq "") { return 0 }
         if (@($a.Methods).Count -eq 0 -or @($b.Methods).Count -eq 0) { Write-Host "  FAIL ${what}: DIA lists $(@($a.Methods).Count) and $(@($b.Methods).Count) member functions in the program's classes"; return 1 }
-        $d = @(Compare-Object @($a.Methods) @($b.Methods))
+        $d = @(Compare-Object -CaseSensitive @($a.Methods) @($b.Methods))
         if ($d.Count -eq 0 -and @($b.Methods).Count -ge 90) { Write-Host "  ok   ${what}: $ok ($(@($b.Methods).Count) lines: access, kind, vftable slot, type, this adjustment)"; return 0 }
         Write-Host "  FAIL ${what}: the member functions DIA lists differ in $($d.Count) of $(@($b.Methods).Count) lines:"
         $d | Select-Object -First 8 | ForEach-Object { Write-Host "         $($_.SideIndicator) $($_.InputObject)" }
@@ -1930,7 +2065,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
             if ($null -eq $ms) { $failed++; continue }
             Write-Host "  ok   ${at}: link /DEBUG says nothing; all $($ms.Own.Count) facts the program prints of its types and variables are the PDB's (dbghelp)"
             if ($null -ne $clBuild) {
-                $d = @(Compare-Object $clBuild.About $ms.About)
+                $d = @(Compare-Object -CaseSensitive $clBuild.About $ms.About)
                 if ($d.Count -eq 0) { Write-Host "  ok   ${at}: dbghelp's description of the program's types ($($ms.About.Count) lines: members with their types, bases, enumerators) is the one of cl /Z7's build" }
                 else { Write-Host "  FAIL ${at}: $($d.Count) lines of the type description differ from cl /Z7's build:"; $d | Select-Object -First 8 | ForEach-Object { Write-Host "         $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
                 if ($members) { $failed += (Test-Methods $at $clBuild $ms "the member functions DIA lists in the program's classes are those of cl /Z7's build, what cl generates itself apart") }
@@ -1939,18 +2074,18 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
                 $msOfG = $ms
                 if ($diaTypes -ne "" -and @($ms.Methods).Count -ne 0) { Write-Host "  FAIL ${at}: DIA lists $(@($ms.Methods).Count) member functions in the classes, which are -g2's"; $failed++ }
             }
-            elseif ($null -ne $msOfG -and @(Compare-Object $msOfG.About $ms.About).Count -ne 0) { Write-Host "  FAIL ${at}: dbghelp's description of the types is not -g's"; $failed++ }
+            elseif ($null -ne $msOfG -and @(Compare-Object -CaseSensitive $msOfG.About $ms.About).Count -ne 0) { Write-Host "  FAIL ${at}: dbghelp's description of the types is not -g's"; $failed++ }
             $mixed = Test-TypesBuild "$at, types.cpp by cppparse and types2.cpp by cl" $linkExe @("$withG\types6.obj", "$tdir\types2-cl.obj") "$tag-mixed-ms"
             if ($null -eq $mixed) { $failed++ }
-            elseif (@(Compare-Object $ms.About $mixed.About).Count -eq 0) { Write-Host "  ok   ${at}: mixed with cl /Z7's object of types2.cpp, the facts hold and the description is the same" }
+            elseif (@(Compare-Object -CaseSensitive $ms.About $mixed.About).Count -eq 0) { Write-Host "  ok   ${at}: mixed with cl /Z7's object of types2.cpp, the facts hold and the description is the same" }
             else { Write-Host "  FAIL ${at}: mixed with cl's object the description differs"; $failed++ }
             if ($members -and $null -ne $mixed) { $failed += (Test-Methods "$at, mixed" $ms $mixed "the member functions are the same lines") }
             if ($grideLink -ne "") {
                 $gr = Test-TypesBuild "$at, GRIDE's link" $grideLink $objs "$tag-gr"
                 $grMixed = Test-TypesBuild "$at, mixed, GRIDE's link" $grideLink @("$withG\types6.obj", "$tdir\types2-cl.obj") "$tag-mixed-gr"
                 if ($null -eq $gr -or $null -eq $grMixed) { $failed++ }
-                elseif (@(Compare-Object $ms.About $gr.About).Count -eq 0 -and @(Compare-Object $ms.About $grMixed.About).Count -eq 0) { Write-Host "  ok   ${at}: GRIDE's link says nothing, and its PDB gives the driver the same $($gr.About.Count) lines, mixed too" }
-                else { Write-Host "  FAIL ${at}: the driver's lines differ between Microsoft's PDB and GRIDE's"; Compare-Object $ms.About $gr.About | Select-Object -First 8 | ForEach-Object { Write-Host "         $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
+                elseif (@(Compare-Object -CaseSensitive $ms.About $gr.About).Count -eq 0 -and @(Compare-Object -CaseSensitive $ms.About $grMixed.About).Count -eq 0) { Write-Host "  ok   ${at}: GRIDE's link says nothing, and its PDB gives the driver the same $($gr.About.Count) lines, mixed too" }
+                else { Write-Host "  FAIL ${at}: the driver's lines differ between Microsoft's PDB and GRIDE's"; Compare-Object -CaseSensitive $ms.About $gr.About | Select-Object -First 8 | ForEach-Object { Write-Host "         $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
                 if ($members -and $null -ne $gr -and $null -ne $grMixed) {
                     $failed += (Test-Methods "$at, GRIDE's link" $ms $gr "the member functions from GRIDE's PDB are the lines from Microsoft's")
                     $failed += (Test-Methods "$at, mixed, GRIDE's link" $ms $grMixed "the member functions are the same lines")
@@ -2080,7 +2215,7 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
             $theirs = @{}; $cur = $null
             foreach ($l in $diaOut) { if ("$l" -match '^@(\w+) ') { $cur = $Matches[1]; $theirs[$cur] = @() } elseif ($cur -and "$l".Trim() -notmatch '^S ') { $theirs[$cur] += ("$l".Trim() -replace '^[PL] this ', 'X this ') } }
             $differ = @()
-            foreach ($k in $mine.Keys) { if (-not $theirs.ContainsKey($k) -or @(Compare-Object @($mine[$k] | Sort-Object) @($theirs[$k] | Sort-Object)).Count -ne 0) { $differ += $k } }
+            foreach ($k in $mine.Keys) { if (-not $theirs.ContainsKey($k) -or @(Compare-Object -CaseSensitive @($mine[$k] | Sort-Object) @($theirs[$k] | Sort-Object)).Count -ne 0) { $differ += $k } }
             if ($differ.Count -eq 0) { Write-Host "  ok   ${what}: DIA gives the same variables the same places at all $($mine.Count) checkpoint callers" }
             else { Write-Host "  FAIL ${what}: DIA differs from dbghelp at $($differ.Count) address(es): $($differ -join ', ')"; return "" }
         }
@@ -2138,8 +2273,8 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
         }
         $hits = @($answers[$msExe] | Where-Object { $_ -match '^Breakpoint \d+ hit' }).Count
         $vals = @($answers[$msExe] | Where-Object { $_ -match '^ADDR @rbp' }).Count
-        if ($hits -eq $bps.Count -and $vals -gt 30 -and @(Compare-Object $answers[$msExe] $answers[$grideExe]).Count -eq 0) { Write-Host "  ok   gride-dbg stops at $hits checkpoint lines and dv lists $vals variables in the frame, the same lines from both linkers' programs" }
-        else { Write-Host "  FAIL gride-dbg: $hits of $($bps.Count) breakpoints hit, $vals variables in the frame; from the two linkers' programs:"; Compare-Object $answers[$msExe] $answers[$grideExe] | Select-Object -First 8 | ForEach-Object { Write-Host "         $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
+        if ($hits -eq $bps.Count -and $vals -gt 30 -and @(Compare-Object -CaseSensitive $answers[$msExe] $answers[$grideExe]).Count -eq 0) { Write-Host "  ok   gride-dbg stops at $hits checkpoint lines and dv lists $vals variables in the frame, the same lines from both linkers' programs" }
+        else { Write-Host "  FAIL gride-dbg: $hits of $($bps.Count) breakpoints hit, $vals variables in the frame; from the two linkers' programs:"; Compare-Object -CaseSensitive $answers[$msExe] $answers[$grideExe] | Select-Object -First 8 | ForEach-Object { Write-Host "         $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
     } elseif ($grideLink -ne "") { Write-Host "  note gride-dbg not found, it is not tried" }
     # stage 3, the optimiser's tables (docs\design-codeview.md 5.4), read in the IR dump of vars.cpp at -O2 with -g: which
     # variables have one definition (a temporary), which lost a store. A parameter that is not assigned has its incoming
@@ -2246,8 +2381,8 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
             $answers[$pe] = @(Get-Content $out | ForEach-Object { $_ -replace '[0-9a-f]{8}`[0-9a-f]{8}', 'ADDR' -replace '\+0x[0-9a-f]+:', '+OFF:' -replace '^vars-table-O2-(ms|gr)!', 'vars!' -replace ' = \d{9,}$', ' = ADDR' })
         }
         $hits = @($answers[$optMs] | Where-Object { $_ -match '^Breakpoint \d+ hit' }).Count
-        if ($hits -eq $bps.Count -and @(Compare-Object $answers[$optMs] $answers[$optGride]).Count -eq 0) { Write-Host "  ok   -O2: gride-dbg stops at $hits checkpoint lines and dv prints the same $($answers[$optMs].Count) lines from both linkers' programs" }
-        else { Write-Host "  FAIL -O2: gride-dbg: $hits of $($bps.Count) breakpoints hit; from the two linkers' programs:"; Compare-Object $answers[$optMs] $answers[$optGride] | Select-Object -First 8 | ForEach-Object { Write-Host "         $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
+        if ($hits -eq $bps.Count -and @(Compare-Object -CaseSensitive $answers[$optMs] $answers[$optGride]).Count -eq 0) { Write-Host "  ok   -O2: gride-dbg stops at $hits checkpoint lines and dv prints the same $($answers[$optMs].Count) lines from both linkers' programs" }
+        else { Write-Host "  FAIL -O2: gride-dbg: $hits of $($bps.Count) breakpoints hit; from the two linkers' programs:"; Compare-Object -CaseSensitive $answers[$optMs] $answers[$optGride] | Select-Object -First 8 | ForEach-Object { Write-Host "         $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
     }
     if ($failed -ne 0) { throw "$failed CodeView variable check(s) failed" }
 
@@ -2469,8 +2604,8 @@ $rtOut = Build-Runtime "out\x64\cppparse_rt.obj"
             }
             $ours = @($tG | ForEach-Object { "$($_.Name) $($_.Kind) $($_.Sum)" })
             $notSha = @($theirs | Where-Object { $_ -notmatch ' 3 [0-9a-f]{64}$' })
-            if ($rrc -eq 0 -and $theirs.Count -ne 0 -and $theirs.Count -eq $ours.Count -and $notSha.Count -eq 0 -and @(Compare-Object $ours $theirs).Count -eq 0) { Write-Host "  ok   ${at}: llvm-readobj reads the same $($theirs.Count) entries from the object, each with its name, kind 3 (SHA256) and those 32 bytes" }
-            else { Write-Host "  FAIL ${at}: llvm-readobj (exit $rrc) reads $($theirs.Count) entries, $($notSha.Count) of them without a SHA-256; this test reads $($ours.Count):"; Compare-Object $ours $theirs | Select-Object -First 6 | ForEach-Object { Write-Host "         $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
+            if ($rrc -eq 0 -and $theirs.Count -ne 0 -and $theirs.Count -eq $ours.Count -and $notSha.Count -eq 0 -and @(Compare-Object -CaseSensitive $ours $theirs).Count -eq 0) { Write-Host "  ok   ${at}: llvm-readobj reads the same $($theirs.Count) entries from the object, each with its name, kind 3 (SHA256) and those 32 bytes" }
+            else { Write-Host "  FAIL ${at}: llvm-readobj (exit $rrc) reads $($theirs.Count) entries, $($notSha.Count) of them without a SHA-256; this test reads $($ours.Count):"; Compare-Object -CaseSensitive $ours $theirs | Select-Object -First 6 | ForEach-Object { Write-Host "         $($_.SideIndicator) $($_.InputObject)" }; $failed++ }
         } else { Write-Host "  note ${at}: llvm-readobj is not found, the table is read by this test alone" }
         # cl's table of the same unit: the same files, every one the unit includes (cl in its own order), with the same bytes
         $clBy = @{}; foreach ($e in $clTable) { $clBy[$e.Name.ToLower()] = $e }
